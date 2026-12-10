@@ -10,8 +10,8 @@ pytest.importorskip("pycde")
 
 from cppl.codegen import generate_mlir, generate_verilog
 from cppl.ir.parser import parse_design
-from cppl.ir.validator import validate_design
-from cppl.ir.infer import infer_widths
+from cppl.verification.validator import validate_design
+from cppl.verification.infer import infer_widths
 
 PROJECT_DIR = os.path.join(os.path.dirname(__file__), "..")
 EXAMPLES_DIR = os.path.join(PROJECT_DIR, "examples", "json")

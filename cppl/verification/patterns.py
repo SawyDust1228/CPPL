@@ -7,7 +7,7 @@ from typing import Sequence
 
 from .infer import ValueInfo
 from .interpreter import Interpreter
-from ..frontend.patterns import Case, Pattern, Sequence
+from ..frontend.patterns import Case, Pattern, Sequence as PatternSequence
 from ..ir.errors import DiagnosticIssue, PatternMismatch, SimulationError
 from ..ir.models import Module
 
@@ -70,7 +70,7 @@ def run_patterns(
             continue
         if isinstance(pattern, Case):
             steps = ((dict(pattern.inputs), dict(pattern.outputs), dict(pattern.probes)),)
-        elif isinstance(pattern, Sequence):
+        elif isinstance(pattern, PatternSequence):
             steps = tuple(
                 (dict(step.inputs), dict(step.outputs), dict(step.probes))
                 for step in pattern.steps

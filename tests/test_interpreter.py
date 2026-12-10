@@ -6,7 +6,7 @@ import pytest
 
 from cppl import Interpreter, SimulationError
 from cppl.design import Design
-from cppl.ir.infer import infer_widths
+from cppl.verification.infer import infer_widths
 from cppl.ir.parser import parse_design
 
 

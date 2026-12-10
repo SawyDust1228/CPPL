@@ -4,7 +4,17 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import Enum
+import re
 from typing import Dict, List, Union
+
+
+SSA_ID_PATTERN = r"^[A-Za-z_][A-Za-z0-9_$]*$"
+SSA_ID_RE = re.compile(SSA_ID_PATTERN)
+
+
+def is_valid_ssa_id(value: object) -> bool:
+    """Return whether *value* is a legal, non-numeric SSA identifier."""
+    return isinstance(value, str) and SSA_ID_RE.fullmatch(value) is not None
 
 
 class PortDir(Enum):

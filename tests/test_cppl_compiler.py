@@ -13,7 +13,7 @@ from cppl.agents.worker import (
     build_stub_modules,
 )
 from cppl.frontend.compiler import CompileResult
-from cppl.frontend.prompt import build_user_prompt, SYSTEM_PROMPT
+from cppl.agents.context import GENERATION_SYSTEM_PROMPT, build_agent_context
 from cppl.harness.schema import IRSchemaError, validate_ir_body
 
 
@@ -114,15 +114,15 @@ class TestPromptBuilding:
             """out = a + b."""
             pass
 
-        prompt = json.loads(build_user_prompt(Adder))
+        prompt = json.loads(build_agent_context(Adder, [], []).user_prompt)
         assert prompt["module"] == "Adder"
         assert prompt["ports"][0] == {"name": "a", "direction": "input", "width": 8, "type": "bits"}
         assert prompt["requirements"] == "out = a + b."
 
     def test_system_prompt_not_empty(self):
-        assert len(SYSTEM_PROMPT) > 100
-        assert "output" in SYSTEM_PROMPT
-        assert "constant" in SYSTEM_PROMPT
+        assert len(GENERATION_SYSTEM_PROMPT) > 100
+        assert "output" in GENERATION_SYSTEM_PROMPT
+        assert "constant" in GENERATION_SYSTEM_PROMPT
 
 
 # -----------------------------------------------------------------------
@@ -161,7 +161,7 @@ class TestPromptWithInstances:
             adder8_out = Adder8(op_a, op_b)
             return f"res = {adder8_out} when op_code is 00. zero = 1 when res is 0."
 
-        prompt = json.loads(build_user_prompt(ALU))
+        prompt = json.loads(build_agent_context(ALU, ALU.instances, []).user_prompt)
         instance, = prompt["instances"]
         assert instance["placement"] == "already_preplaced"
         assert instance["module"] == "Adder8"
@@ -174,7 +174,7 @@ class TestPromptWithInstances:
             """out = a."""
             pass
 
-        prompt = json.loads(build_user_prompt(Simple))
+        prompt = json.loads(build_agent_context(Simple, [], []).user_prompt)
         assert not prompt["instances"]
 
 

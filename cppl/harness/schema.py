@@ -14,7 +14,7 @@ from pydantic import (
 )
 
 from ..ir.errors import DiagnosticIssue
-from ..ir.identifiers import SSA_ID_PATTERN
+from ..ir.models import SSA_ID_PATTERN
 
 
 class StrictModel(BaseModel):

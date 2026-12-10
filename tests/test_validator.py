@@ -1,10 +1,10 @@
-"""Tests for ir.validator."""
+"""Tests for semantic IR validation."""
 
 import pytest
 
 from cppl.ir.errors import CycleError, SSAError, ValidationError
 from cppl.ir.parser import parse_design
-from cppl.ir.validator import validate_design
+from cppl.verification.validator import validate_design
 from cppl.ir.models import ConstantOp, Module, OutputOp, PortDef, PortDir
 
 

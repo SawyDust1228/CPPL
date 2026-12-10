@@ -1,10 +1,10 @@
 """Intermediate representation: parsing, validation, and inference."""
 
 from .parser import parse_design
-from .validator import validate_design
-from .infer import infer_widths
-from .interpreter import Interpreter
-from .patterns import run_patterns
+from ..verification.validator import validate_design
+from ..verification.infer import infer_widths
+from ..verification.interpreter import Interpreter
+from ..verification.patterns import run_patterns
 from .errors import (
     CircuitPPLError,
     DiagnosticIssue,

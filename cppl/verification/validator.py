@@ -12,7 +12,6 @@ from ..ir.errors import (
     ValidationError,
     issues_from_errors,
 )
-from ..ir.identifiers import is_valid_ssa_id
 from ..ir.models import (
     ConstantOp,
     ExtractOp,
@@ -23,6 +22,7 @@ from ..ir.models import (
     OutputOp,
     PortDir,
     RegOp,
+    is_valid_ssa_id,
 )
 
 

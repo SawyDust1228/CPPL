@@ -7,8 +7,8 @@ pytest.importorskip("pycde")
 from cppl.codegen import generate_mlir, generate_verilog
 from cppl.ir.errors import CodegenError, WidthError
 from cppl.ir.parser import parse_design
-from cppl.ir.validator import validate_design
-from cppl.ir.infer import infer_widths
+from cppl.verification.validator import validate_design
+from cppl.verification.infer import infer_widths
 
 
 def compile_fixture(json_str: str) -> str:

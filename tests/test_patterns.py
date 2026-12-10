@@ -11,9 +11,9 @@ from cppl.agents.runtime import CompilationCoordinator
 from cppl.agents.cache import ModuleCache
 from cppl.frontend.patterns import pattern_as_dict
 from cppl.ir.errors import PatternMismatch
-from cppl.ir.infer import infer_widths
 from cppl.ir.parser import parse_design
-from cppl.ir.patterns import run_patterns
+from cppl.verification.infer import infer_widths
+from cppl.verification.patterns import run_patterns
 
 
 class FakeBackend:

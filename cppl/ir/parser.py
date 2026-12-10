@@ -6,7 +6,6 @@ import json
 from typing import Any, Dict, List, Union
 
 from .errors import DiagnosticIssue, ParseError, issues_from_errors
-from .identifiers import is_valid_ssa_id
 from .models import (
     BINARY_OPS,
     CAST_OPS,
@@ -29,6 +28,7 @@ from .models import (
     RegOp,
     UnaryOp,
     VariadicOp,
+    is_valid_ssa_id,
 )
 
 
