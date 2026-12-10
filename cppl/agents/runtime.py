@@ -19,6 +19,8 @@ from .models import (
     CompileOptions,
     CompilationReport,
     ModuleCompileReport,
+    PPAOptions,
+    PPAReport,
     ResolvedAgentConfig,
 )
 from .worker import ModuleCompiler, ModuleAgentState, build_stub_modules
@@ -35,11 +37,12 @@ from ..harness import (
     NullCompileObserver,
     TerminalCompileUI,
 )
-from ..ir.infer import infer_widths
 from ..ir.errors import issues_from_errors
-from ..ir.patterns import run_patterns
 from ..ir.parser import parse_design
-from ..ir.validator import validate_design
+from ..verification.infer import infer_widths
+from ..verification.patterns import run_patterns
+from ..verification.ppa import optimize_design
+from ..verification.validator import validate_design
 
 
 class LazyBackend:
@@ -122,6 +125,7 @@ class CompilationCoordinator:
         run_key: str,
         resume: bool,
         modules: list[ModuleDef],
+        ppa_options: PPAOptions | None = None,
     ) -> CompilationReport:
         def initialize(state: CompilationState) -> dict:
             modules = state["modules"]
@@ -409,20 +413,16 @@ class CompilationCoordinator:
                 and reports[mod.name].module_dict is not None
             ]
             design_error = None
+            ppa_report = None
             if all(reports[mod.name].success for mod in modules):
-                try:
-                    events.emit(
-                        "design_validate",
-                        stage="final_validation",
-                        message="validating complete design",
-                    )
-                    external_instances = [
-                        inst
-                        for mod in modules
-                        for inst in mod.instances
-                        if inst.target_name not in hierarchy.by_name
-                    ]
-                    parsed = parse_design(build_stub_modules(external_instances) + ordered)
+                external_instances = [
+                    inst for mod in modules for inst in mod.instances
+                    if inst.target_name not in hierarchy.by_name
+                ]
+                stubs = build_stub_modules(external_instances)
+
+                def validate_complete(raw: list[dict]):
+                    parsed = parse_design(stubs + raw)
                     validate_design(parsed)
                     widths = infer_widths(parsed)
                     for mod in modules:
@@ -449,6 +449,36 @@ class CompilationCoordinator:
                                 metadata={"category": type(exc).__name__},
                             )
                             raise
+                    return parsed, widths
+
+                try:
+                    events.emit(
+                        "design_validate",
+                        stage="final_validation",
+                        message="validating complete design",
+                    )
+                    parsed, widths = validate_complete(ordered)
+                    if ppa_options is not None:
+                        ppa_report = PPAReport()
+                        events.emit("ppa_start", stage="ppa", message="measuring baseline synthesis")
+                        optimized = optimize_design(
+                            ordered, [mod for mod in parsed if mod.name in hierarchy.by_name],
+                            widths, hierarchy, module_compiler, reports, ppa_options, ppa_report,
+                        )
+                        validate_complete(optimized)
+                        ordered = optimized
+                        final_modules = {module["name"]: module for module in ordered}
+                        artifacts: dict[str, CompiledModuleArtifact] = {}
+                        for name in sorted(final_modules, key=hierarchy.depths.__getitem__):
+                            report = reports[name]
+                            report.module_dict = final_modules[name]
+                            dependencies = [artifacts[dep] for dep in sorted(hierarchy.dependencies[name])]
+                            artifact = cache.artifact_for(
+                                final_modules[name], dependencies, patterns_checked=report.patterns_checked,
+                            )
+                            artifacts[name] = artifact
+                            report.artifact_hash = artifact.semantic_hash
+                            report.dependency_hashes = dict(artifact.dependency_hashes)
                 except Exception as exc:
                     design_error = f"{type(exc).__name__}: {exc}"
             else:
@@ -463,11 +493,12 @@ class CompilationCoordinator:
                 llm_calls=sum(
                     report.model_turns
                     for report in reports.values()
-                ),
+                ) + (sum(module.model_turns for module in ppa_report.modules.values()) if ppa_report else 0),
                 cache_hits=sum(1 for report in reports.values() if report.cache_hit),
                 design_error=design_error,
                 run_id=run_key,
                 resumed_modules=sum(1 for report in reports.values() if report.resumed),
+                ppa=ppa_report,
             )
             if result.success:
                 events.emit(
@@ -560,7 +591,8 @@ class CompilationCoordinator:
         )
         try:
             return self.compile_design(
-                module_compiler, cache, events, checkpoints, run_key, options.resume, modules
+                module_compiler, cache, events, checkpoints, run_key, options.resume, modules,
+                options.ppa,
             )
         except Exception as exc:
             events.emit(

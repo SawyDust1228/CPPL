@@ -37,11 +37,11 @@ from ..ir.errors import (
     ValidationError,
     issues_from_errors,
 )
-from ..ir.infer import infer_widths
-from ..ir.patterns import run_patterns
 from ..ir.parser import parse_design
-from ..ir.validator import validate_design
 from ..harness.schema import IRSchemaError, validate_ir_body
+from ..verification.infer import infer_widths
+from ..verification.patterns import run_patterns
+from ..verification.validator import validate_design
 
 
 def extract_json_array(text: str) -> list:
@@ -206,6 +206,7 @@ class ModuleAgentState(TypedDict, total=False):
     response_text: str
     tool_pattern_hashes: tuple[str, ...]
     pattern_results: dict[str, tuple[bool, int, str]]
+    ppa_feedback: dict
     force_direct_generation: bool
     route: str
 
@@ -468,6 +469,7 @@ class ModuleCompiler:
             state["deferred"],
             candidate=state.get("candidate"),
             diagnostic=state.get("diagnostic"),
+            ppa_feedback=state.get("ppa_feedback"),
         )
         estimated_input = min(context.input_tokens_estimate, self.config.input_budget_tokens)
         report.input_tokens_estimate += estimated_input
@@ -501,6 +503,9 @@ class ModuleCompiler:
         diagnostic = state.get("diagnostic")
         if diagnostic is not None and generation_call > 1:
             message += f" after {diagnostic.category}"
+        if "ppa_feedback" in state:
+            event_kind = "ppa_generate"
+            message = f"generating IR optimization candidate {generation_call}"
         self.events.emit(
             event_kind,
             module_name=state["mod"].name,
@@ -787,7 +792,7 @@ class ModuleCompiler:
             report.input_tokens_estimate + report.output_tokens_estimate
         )
         self.events.emit(
-            "module_failed",
+            "ppa_generation_failed" if "ppa_feedback" in state else "module_failed",
             module_name=state["mod"].name,
             stage=report.status,
             attempt=report.attempts or None,

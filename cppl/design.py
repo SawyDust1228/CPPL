@@ -6,8 +6,8 @@ import json
 from typing import TYPE_CHECKING, List, Optional
 
 from .ir.parser import parse_design
-from .ir.validator import validate_design
-from .ir.infer import infer_widths
+from .verification.validator import validate_design
+from .verification.infer import infer_widths
 
 from .agents.models import AgentConfig, CompileOptions, CompilationReport
 from .frontend.compiler import CompilationError, compile_modules_with_report
@@ -15,7 +15,7 @@ from .frontend.module import ModuleDef
 from .harness import CompileObserver
 
 if TYPE_CHECKING:
-    from .ir.interpreter import Interpreter
+    from .verification.interpreter import Interpreter
 
 
 class Design:
@@ -28,7 +28,7 @@ class Design:
         observer: CompileObserver | None = None,
     ) -> None:
         self._modules: List[ModuleDef] = []
-        self._compiled: Optional[List[dict]] = None
+        self._base_compile_report: CompilationReport | None = None
         self.agent_config = agent_config
         self.observer = observer
         self.last_compile_report: CompilationReport | None = None
@@ -44,7 +44,7 @@ class Design:
         seen = {m.name for m in self._modules}
         for mod in mods:
             self.add_recursive(mod, seen)
-        self._compiled = None
+        self._base_compile_report = None
         self.last_compile_report = None
         return self
 
@@ -66,9 +66,6 @@ class Design:
         options: CompileOptions | None = None,
     ) -> List[dict]:
         """Compile every module via the LLM and return validated JSON-IR dicts."""
-        if self._compiled is not None:
-            return self._compiled
-
         report = self.compile_with_report(
             max_retries=max_retries,
             observer=observer,
@@ -86,8 +83,10 @@ class Design:
         options: CompileOptions | None = None,
     ) -> CompilationReport:
         """Compile the design and return detailed agent/runtime metadata."""
-        if self._compiled is not None and self.last_compile_report is not None:
-            return self.last_compile_report
+        optimize = options is not None and options.ppa is not None
+        if not optimize and self._base_compile_report is not None:
+            self.last_compile_report = self._base_compile_report
+            return self._base_compile_report
 
         compile_kwargs = {
             "max_retries": max_retries,
@@ -98,8 +97,8 @@ class Design:
             compile_kwargs["options"] = options
         report = compile_modules_with_report(self._modules, **compile_kwargs)
         self.last_compile_report = report
-        if report.success:
-            self._compiled = report.modules
+        if report.success and not optimize:
+            self._base_compile_report = report
         return report
 
     def to_json(
@@ -178,7 +177,7 @@ class Design:
         options: CompileOptions | None = None,
     ) -> "Interpreter":
         """Compile the design and return a stateful IR interpreter."""
-        from .ir.interpreter import Interpreter
+        from .verification.interpreter import Interpreter
 
         pipeline_kwargs = {"max_retries": max_retries}
         if observer is not None:

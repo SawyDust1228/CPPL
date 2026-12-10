@@ -198,6 +198,26 @@ expose a CPPL `Design` named `design`. Use `--design NAME` for a different
 variable and only run Python files you trust. Python DSL compilation uses the
 configured model. JSON IR validation and code generation work offline.
 
+### Optimize after simulation
+
+On Linux, enable synthesis-driven optimization for a Python DSL design.
+
+```console
+circuitppl examples/python/cppl_demo.py --verilog --optimize-ppa --ppa-iterations 3
+```
+
+The agent edits module IR through the same tools used for simulation repairs.
+After a candidate passes validation and the existing simulation patterns, Yosys
+measures the generated hardware. CPPL retains a candidate only when it improves
+one module metric without increasing either metric for the module or its affected
+design tops. Cell count and combinational depth are proxies for area and timing.
+Power is unmeasured. Modules without patterns can still be optimized and report
+zero checked patterns.
+
+The CLI prints measurements and candidate outcomes to stderr. In Python, request
+the same flow with `CompileOptions(ppa=PPAOptions(max_iterations=3))` and read
+`report.ppa` from `design.compile_with_report(options=options)`.
+
 ## JSON-IR Format
 
 The intermediate representation is a JSON array of modules. Each module has `name`, `ports`, and a `body` of SSA operations:
@@ -311,8 +331,11 @@ If you use CPPL in your research, please cite:
 
 ```
 cppl/
-├── frontend/          # DSL types, @module decorator, LLM compiler, prompts
-├── ir/                # JSON-IR models, parser, validator, width inference
+├── frontend/          # DSL types, @module decorator, compiler entry points
+├── agents/            # Deep Agents compilation and shared IR tools
+│   └── tools/         # SSA edits and IR tool sessions
+├── ir/                # JSON-IR models and parser
+├── verification/      # IR validation, simulation, and Yosys optimization
 ├── codegen/           # MLIR/Verilog generation via CIRCT
 examples/
 ├── json/              # JSON-IR examples

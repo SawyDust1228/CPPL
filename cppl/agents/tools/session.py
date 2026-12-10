@@ -15,7 +15,8 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Mapping
 
-from ..ir.errors import PatternMismatch
+from .operations import IRToolError, edit_operation, inspect_value, redirect_uses
+from ...ir.errors import PatternMismatch
 
 
 TOOL_PROTOCOL_VERSION = "cppl-ir-tools-v2"
@@ -29,10 +30,6 @@ def render_candidate(candidate: list) -> str:
 def detect_unix_capabilities() -> tuple[str, ...]:
     """Return optional Unix executors available to the isolated tool layer."""
     return tuple(name for name in ("jq", "rg") if shutil.which(name))
-
-
-class IRToolError(ValueError):
-    """A tool request is invalid or cannot be completed safely."""
 
 
 class ToolSessionError(RuntimeError):
@@ -227,19 +224,7 @@ class IRToolSession:
 
     @property
     def capabilities(self) -> tuple[str, ...]:
-        result = [
-            "replace_ir",
-            "patch_ir",
-            "query_ir",
-            "search_context",
-            "diff_ir",
-            "validate_ir",
-            "run_patterns",
-            "submit_ir",
-        ]
-        if self.executables.get("jq"):
-            result.insert(3, "transform_ir_jq")
-        return tuple(result)
+        return tuple(definition["name"] for definition in self.tool_definitions)
 
     @property
     def pattern_results(self) -> dict[str, tuple[bool, int, str]]:
@@ -289,6 +274,42 @@ class IRToolSession:
                     "type": "object",
                     "properties": {"pointer": {"type": "string"}},
                     "required": ["pointer"],
+                    "additionalProperties": False,
+                },
+            ),
+            self._definition(
+                "inspect_ir_value",
+                "Find an SSA value's producer and users by ID, without JSON array indices.",
+                {
+                    "type": "object",
+                    "properties": {"value_id": {"type": "string"}},
+                    "required": ["value_id"],
+                    "additionalProperties": False,
+                },
+            ),
+            self._definition(
+                "edit_ir_op",
+                "Insert, replace, or remove an operation using an SSA result ID as the anchor. "
+                "An empty value_id selects the output op. Replace preserves all result IDs.",
+                {
+                    "type": "object",
+                    "properties": {
+                        "action": {"enum": ["insert_before", "replace", "remove"]},
+                        "value_id": {"type": "string"},
+                        "operation": {"type": "object"},
+                    },
+                    "required": ["action", "value_id"],
+                    "additionalProperties": False,
+                },
+            ),
+            self._definition(
+                "redirect_ir_uses",
+                "Replace every operand reference to old_id with new_id, including output bindings. "
+                "This leaves producer IDs and literal attributes in place.",
+                {
+                    "type": "object",
+                    "properties": {"old_id": {"type": "string"}, "new_id": {"type": "string"}},
+                    "required": ["old_id", "new_id"],
                     "additionalProperties": False,
                 },
             ),
@@ -412,6 +433,21 @@ class IRToolSession:
     def tool_query_ir(self, pointer: str) -> dict:
         return {"value": query_pointer(self.candidate, pointer)}
 
+    def tool_inspect_ir_value(self, value_id: str) -> dict:
+        return inspect_value(self._typed_candidate(), value_id)
+
+    def tool_edit_ir_op(self, action: str, value_id: str, operation: dict | None = None) -> dict:
+        body = self._typed_candidate()
+        edit_operation(body, action, value_id, operation)
+        self.commit_candidate(body)
+        return self._candidate_summary()
+
+    def tool_redirect_ir_uses(self, old_id: str, new_id: str) -> dict:
+        body = self._typed_candidate()
+        redirected = redirect_uses(body, old_id, new_id)
+        self.commit_candidate(body)
+        return {"references_redirected": redirected, **self._candidate_summary()}
+
     def tool_transform_ir_jq(self, filter: str) -> dict:
         executable = self.executables.get("jq")
         if not executable:
@@ -509,7 +545,7 @@ class IRToolSession:
             if not ok:
                 raise IRToolError(
                     "This unchanged candidate already failed patterns. Edit it "
-                    "with patch_ir or replace_ir before running patterns again. "
+                    "before running patterns again. "
                     f"Cached failure: {message}"
                 )
             return {"valid": True, "patterns_checked": checked, "cached": True}

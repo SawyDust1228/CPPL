@@ -46,8 +46,9 @@ TOOL_SYSTEM_SUFFIX = r"""
 When JSON-IR tools are available, use them to build or repair the candidate, inspect
 focused values, validate the result, and call submit_ir only after it is ready. Tool
 errors are actionable validation feedback. The candidate persists across tool rounds
-and repair sessions: prefer focused patch_ir edits over replacing a mostly-correct
-candidate. Bracket notation such as x[1] is never an SSA reference; create an extract
+and repair sessions. Inspect producers and users with inspect_ir_value, edit operations
+with edit_ir_op, and redirect references with redirect_ir_uses. Use patch_ir for edits
+those tools cannot express. Bracket notation such as x[1] is never an SSA reference; create an extract
 operation first. Never emit shell commands or attempt to access paths; only use the
 named tools. You may still return one complete JSON array directly when tools are
 unavailable."""
@@ -146,9 +147,17 @@ def build_agent_context(
     *,
     candidate: list | None = None,
     diagnostic: DiagnosticPacket | None = None,
+    ppa_feedback: dict | None = None,
 ) -> AgentContext:
     payload = build_base_payload(mod, preplaced_instances, deferred_instances, mod.docstring)
-    if candidate is not None:
+    if ppa_feedback is not None:
+        payload.update(task="optimize_module_body", candidate=candidate, synthesis=ppa_feedback)
+        payload["rules"].extend([
+            "Edit the incumbent IR with the SSA tools, then call submit_ir.",
+            "Preserve all behavior and instance targets, names, result IDs, and connections.",
+            "Reduce cell count or combinational logic depth without increasing either metric.",
+        ])
+    elif candidate is not None:
         payload["task"] = "repair_module_body"
         payload["candidate"] = candidate
         payload["diagnostic"] = diagnostic.as_dict() if diagnostic else {}

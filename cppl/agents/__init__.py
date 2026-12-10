@@ -8,6 +8,7 @@ from .models import (
     ContextBudgetError,
     DiagnosticPacket,
     ModuleCompileReport,
+    PPAOptions,
 )
 from .runtime import CompilationCoordinator
 from .backend import DeepAgentsBackend, LLMBackendError
@@ -22,6 +23,7 @@ __all__ = [
     "ContextBudgetError",
     "DiagnosticPacket",
     "ModuleCompileReport",
+    "PPAOptions",
     "DeepAgentsBackend",
     "LLMBackendError",
     "CompileEvent",

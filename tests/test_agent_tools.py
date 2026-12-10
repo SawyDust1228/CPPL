@@ -106,6 +106,38 @@ def test_failed_patch_does_not_mutate_candidate():
         session.close()
 
 
+def test_ssa_operations_repair_and_submit_without_editing_json_text():
+    original = [
+        {"id": "selected", "op": "or", "args": ["a", "b"]},
+        {"id": "value", "op": "reg", "args": ["selected"], "clock": "clk", "enable": "selected"},
+        {"op": "output", "args": {"out": "value"}},
+    ]
+
+    def validate(body, run_patterns):
+        register = next(op for op in body if op["op"] == "reg")
+        if run_patterns and register["args"] == ["selected"]:
+            raise PatternMismatch("the register must sample a")
+        return {"body": body}, 1 if run_patterns else 0
+
+    with make_session(original, has_patterns=True, validator=validate)[0] as session:
+        assert not session.execute("run_patterns", {})["ok"]
+        selection = session.execute("inspect_ir_value", {"value_id": "selected"})
+        assert selection["producers"] == [original[0]]
+        assert selection["users"] == [{"op": "reg", "id": "value"}]
+        assert session.execute("edit_ir_op", {
+            "action": "replace", "value_id": "selected", "operation": {"op": "and", "args": ["a", "b"]},
+        })["ok"]
+        redirected = session.execute("redirect_ir_uses", {"old_id": "selected", "new_id": "a"})
+        assert redirected["references_redirected"] == 2
+        assert session.execute("edit_ir_op", {"action": "remove", "value_id": "selected"})["ok"]
+        assert session.execute("edit_ir_op", {
+            "action": "insert_before", "value_id": "", "operation": {"id": "result", "op": "not", "args": ["value"]},
+        })["ok"]
+        assert session.execute("submit_ir", {})["patterns_checked"] == 1
+        assert session.candidate[0]["enable"] == "a"
+        assert original[0]["op"] == "or"
+
+
 def test_search_and_diff_work_without_external_executables():
     session, _ = make_session([{"op": "output", "args": {"out": "a"}}])
     try:

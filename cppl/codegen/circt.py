@@ -48,7 +48,7 @@ from ..ir.models import (
     UnaryOp,
     VariadicOp,
 )
-from ..ir.infer import ValueInfo
+from ..verification.infer import ValueInfo
 
 
 def integer_type(width: int) -> IntegerType:

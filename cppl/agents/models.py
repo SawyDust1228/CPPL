@@ -247,6 +247,52 @@ class ResolvedAgentConfig:
 
 
 @dataclass(frozen=True)
+class PPAOptions:
+    """Controls for post-simulation Yosys optimization."""
+
+    max_iterations: int = 3
+
+    def __post_init__(self) -> None:
+        if type(self.max_iterations) is not int or self.max_iterations < 1:
+            raise ValueError("PPA max_iterations must be a positive integer")
+
+
+@dataclass(frozen=True)
+class PPAMetrics:
+    """Generic synthesis proxies for area and timing. Power is unmeasured."""
+
+    cell_count: int
+    logic_depth: int
+    power: None = None
+
+    def no_worse_than(self, other: PPAMetrics) -> bool:
+        return self.cell_count <= other.cell_count and self.logic_depth <= other.logic_depth
+
+
+@dataclass(frozen=True)
+class PPAAttempt:
+    accepted: bool
+    reason: str
+    metrics: PPAMetrics | None = None
+
+
+@dataclass
+class ModulePPAReport:
+    baseline: PPAMetrics
+    final: PPAMetrics
+    patterns_checked: int
+    attempts: list[PPAAttempt] = field(default_factory=list)
+    model_turns: int = 0
+
+
+@dataclass
+class PPAReport:
+    top_baselines: dict[str, PPAMetrics] = field(default_factory=dict)
+    top_final: dict[str, PPAMetrics] = field(default_factory=dict)
+    modules: dict[str, ModulePPAReport] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
 class CompileOptions:
     """Per-run controls for resumable compilation.
 
@@ -260,6 +306,7 @@ class CompileOptions:
     max_simulation_attempts: Optional[int] = None
     max_semantic_attempts: Optional[int] = None
     module_deadline_seconds: Optional[float] = None
+    ppa: PPAOptions | None = None
 
 
 @dataclass(frozen=True)
@@ -355,6 +402,7 @@ class CompilationReport:
     design_error: Optional[str] = None
     run_id: Optional[str] = None
     resumed_modules: int = 0
+    ppa: PPAReport | None = None
 
     @property
     def success(self) -> bool:

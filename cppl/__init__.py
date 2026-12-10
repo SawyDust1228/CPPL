@@ -11,9 +11,10 @@ from .agents import (
     CompiledModuleArtifact,
     CompilationReport,
     ModuleCompileReport,
+    PPAOptions,
 )
 from .harness import CompileEvent, CompileObserver, TerminalCompileUI
-from .ir.interpreter import Interpreter
+from .verification.interpreter import Interpreter
 from .ir.errors import PatternDependencyMissing, PatternMismatch, SimulationError
 
 __all__ = [
@@ -36,6 +37,7 @@ __all__ = [
     "CompilationReport",
     "CompiledModuleArtifact",
     "ModuleCompileReport",
+    "PPAOptions",
     "CompileEvent",
     "CompileObserver",
     "TerminalCompileUI",
