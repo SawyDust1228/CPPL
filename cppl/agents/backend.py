@@ -31,7 +31,7 @@ from langchain_core.tools import StructuredTool
 
 from .context import estimate_tokens
 from .models import AgentRuntimeError, ContextBudgetError, ResolvedAgentConfig
-from .tools import IRToolSession, ToolSessionError
+from ..tools import IRToolSession, ToolSessionError
 from ..env import read_project_environment, resolve_env_value
 
 

@@ -11,7 +11,7 @@ from typing import Any, Callable, Optional
 
 from .context import IR_VERSION, PROMPT_VERSION
 from .models import CompiledModuleArtifact, ResolvedAgentConfig
-from .tools import TOOL_PROTOCOL_VERSION, detect_unix_capabilities
+from ..tools import TOOL_PROTOCOL_VERSION, detect_unix_capabilities
 from ..frontend.module import ModuleDef
 from ..frontend.patterns import pattern_as_dict
 from ..ir.errors import CircuitPPLError

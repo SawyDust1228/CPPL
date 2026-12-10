@@ -21,7 +21,7 @@ from .models import (
     ModuleCompileReport,
     ResolvedAgentConfig,
 )
-from .tools import (
+from ..tools import (
     IRToolSession,
     ToolSessionError,
     ToolSessionLimits,

@@ -8,7 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
-from cppl.agents.tools import (
+from cppl.tools import (
     IRToolSession,
     ToolSessionLimits,
     apply_json_patch,

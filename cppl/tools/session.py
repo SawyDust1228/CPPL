@@ -16,7 +16,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Mapping
 
 from .operations import IRToolError, edit_operation, inspect_value, redirect_uses
-from ...ir.errors import PatternMismatch
+from ..ir.errors import PatternMismatch
 
 
 TOOL_PROTOCOL_VERSION = "cppl-ir-tools-v2"

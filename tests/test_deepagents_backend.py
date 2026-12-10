@@ -18,7 +18,7 @@ from langchain_core.outputs import ChatGeneration, ChatResult
 from cppl import In, Out, module
 from cppl.agents.backend import DeepAgentsBackend, LLMBackendError
 from cppl.agents.models import AgentConfig, ContextBudgetError
-from cppl.agents.tools import IRToolSession, ToolSessionError, ToolSessionLimits
+from cppl.tools import IRToolSession, ToolSessionError, ToolSessionLimits
 from cppl.agents.worker import invoke_generation_backend
 from cppl.harness.schema import IRSchemaError, validate_ir_body
 from cppl.agents.runtime import CompilationCoordinator

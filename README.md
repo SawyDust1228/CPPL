@@ -332,8 +332,8 @@ If you use CPPL in your research, please cite:
 ```
 cppl/
 ├── frontend/          # DSL types, @module decorator, compiler entry points
-├── agents/            # Deep Agents compilation and shared IR tools
-│   └── tools/         # SSA edits and IR tool sessions
+├── agents/            # Deep Agents compilation
+├── tools/             # Shared SSA edits and IR tool sessions
 ├── ir/                # JSON-IR models and parser
 ├── verification/      # IR validation, simulation, and Yosys optimization
 ├── codegen/           # MLIR/Verilog generation via CIRCT
