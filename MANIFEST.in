@@ -1,0 +1,7 @@
+graft 3rdparty/yosys
+prune cppl/yosys
+prune 3rdparty/yosys/share
+exclude 3rdparty/yosys/Makefile.conf
+exclude 3rdparty/yosys/yosys 3rdparty/yosys/yosys-abc 3rdparty/yosys/yosys-config
+exclude 3rdparty/yosys/abc/abc
+global-exclude .git *.o *.d *.a *.exe *.so *.dll

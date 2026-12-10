@@ -171,14 +171,20 @@ design = Design(observer=MyObserver())
 
 ### Run the Demo
 
-Install with uv and Python 3.11 or later:
+Install from a Linux checkout with Python 3.11 or later. A source install uses
+GNU Make and compiles the pinned Yosys 0.44 and ABC submodules alongside CPPL.
+Install the [Yosys build prerequisites](https://yosyshq.readthedocs.io/projects/yosys/en/0.44/getting_started/installation.html#build-prerequisites)
+first.
 
 ```console
-uv venv
-uv pip install -e .
+python -m pip install .
+./cppl/yosys/bin/yosys -V
 ```
 
-To build distribution artifacts, run `uv build`.
+The source install creates `cppl/yosys/` if the Yosys executable, ABC executable,
+or runtime data is missing. Subsequent installs reuse the complete build.
+Linux wheels also include this directory. Use `CPPL_YOSYS_JOBS` to set the
+number of parallel compilation jobs.
 
 ```console
 circuitppl examples/json/adder.json --mlir

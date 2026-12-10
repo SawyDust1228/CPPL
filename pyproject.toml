@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=64"]
+requires = ["setuptools>=70.1"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -24,3 +24,4 @@ circuitppl = "cppl.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["cppl*"]
+namespaces = false
