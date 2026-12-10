@@ -1,8 +1,9 @@
-langchain-core>=1,<2
+deepagents==0.7.48
+langchain>=1.5.3,<2
+python-dotenv>=1,<2
+langchain-core>=1.9.2,<2
 langchain-openai>=1,<2
 langchain-anthropic>=1,<2
-langgraph>=1,<2
-langgraph-checkpoint-sqlite>=3,<4
 pydantic>=2.7,<3
 pycde==0.9.1.dev146
 termcolor<3

@@ -13,19 +13,22 @@ import subprocess
 import tempfile
 import time
 from dataclasses import dataclass, field
-from pathlib import Path
 from typing import Any, Callable, Mapping
 
 from ..ir.errors import PatternMismatch
 
 
-TOOL_PROTOCOL_VERSION = "cppl-ir-tools-v1"
+TOOL_PROTOCOL_VERSION = "cppl-ir-tools-v2"
 MAX_CANDIDATE_BYTES = 256 * 1024
+
+
+def render_candidate(candidate: list) -> str:
+    return json.dumps(candidate, ensure_ascii=False, sort_keys=True, indent=2) + "\n"
 
 
 def detect_unix_capabilities() -> tuple[str, ...]:
     """Return optional Unix executors available to the isolated tool layer."""
-    return tuple(name for name in ("jq", "rg", "diff") if shutil.which(name))
+    return tuple(name for name in ("jq", "rg") if shutil.which(name))
 
 
 class IRToolError(ValueError):
@@ -208,17 +211,13 @@ class IRToolSession:
         self._pattern_cache: dict[str, tuple[bool, int, str]] = dict(
             pattern_results or {}
         )
-        self._temp = tempfile.TemporaryDirectory(prefix="cppl-ir-tools-")
-        self.root = Path(self._temp.name)
-        self.baseline: list = copy.deepcopy(initial_candidate or [])
-        self.candidate: list = copy.deepcopy(self.baseline)
-        self._commit_candidate(self.candidate, initialize=True)
-        self._write_json(self.root / "baseline.json", self.baseline)
-        (self.root / "task_context.txt").write_text(task_context, encoding="utf-8")
-        self.executables = {name: shutil.which(name) for name in ("jq", "rg", "diff")}
+        self.task_context = task_context
+        self.baseline = copy.deepcopy(initial_candidate or [])
+        self.commit_candidate(self.baseline)
+        self.executables = {name: shutil.which(name) for name in ("jq", "rg")}
 
     def close(self) -> None:
-        self._temp.cleanup()
+        """End the session. The candidate lives in memory."""
 
     def __enter__(self) -> "IRToolSession":
         return self
@@ -238,7 +237,7 @@ class IRToolSession:
             "run_patterns",
             "submit_ir",
         ]
-        if self.executables["jq"]:
+        if self.executables.get("jq"):
             result.insert(3, "transform_ir_jq")
         return tuple(result)
 
@@ -327,7 +326,7 @@ class IRToolSession:
                 {"type": "object", "properties": {}, "additionalProperties": False},
             ),
         ]
-        if self.executables["jq"]:
+        if self.executables.get("jq"):
             definitions.insert(
                 3,
                 self._definition(
@@ -347,7 +346,9 @@ class IRToolSession:
     def _definition(name: str, description: str, parameters: dict) -> dict:
         return {"name": name, "description": description, "parameters": parameters}
 
-    def execute(self, name: str, arguments: Mapping[str, Any] | None) -> dict[str, Any]:
+    def execute(
+        self, name: str, arguments: Mapping[str, Any] | None, *, limit_output: bool = True,
+    ) -> dict[str, Any]:
         started = time.monotonic()
         self.stats.calls += 1
         self.stats.counts[name] = self.stats.counts.get(name, 0) + 1
@@ -360,7 +361,7 @@ class IRToolSession:
             arguments = dict(arguments or {})
             if name not in self.capabilities:
                 raise IRToolError(f"Unknown or unavailable tool {name!r}.")
-            handler = getattr(self, f"_tool_{name}")
+            handler = getattr(self, f"tool_{name}")
             payload = handler(**arguments)
             result = {"ok": True, **payload}
             ok = True
@@ -374,7 +375,8 @@ class IRToolSession:
             ok = False
         elapsed = time.monotonic() - started
         result["elapsed_seconds"] = round(elapsed, 6)
-        result = self._limit_payload(result)
+        if limit_output:
+            result = self.limit_payload(result)
         if self.event_callback:
             self.event_callback(
                 "tool_finish" if ok else "tool_failed",
@@ -397,26 +399,28 @@ class IRToolSession:
         ):
             raise ToolSessionError("The module token budget was exhausted during tool use.")
 
-    def _tool_replace_ir(self, body: list) -> dict:
+    def tool_replace_ir(self, body: list) -> dict:
         if not isinstance(body, list):
             raise IRToolError("body must be a JSON array.")
-        self._commit_candidate(copy.deepcopy(body))
+        self.commit_candidate(body)
         return self._candidate_summary()
 
-    def _tool_patch_ir(self, operations: list[dict[str, Any]]) -> dict:
-        self._commit_candidate(apply_json_patch(self.candidate, operations))
+    def tool_patch_ir(self, operations: list[dict[str, Any]]) -> dict:
+        self.commit_candidate(apply_json_patch(self.candidate, operations))
         return self._candidate_summary()
 
-    def _tool_query_ir(self, pointer: str) -> dict:
+    def tool_query_ir(self, pointer: str) -> dict:
         return {"value": query_pointer(self.candidate, pointer)}
 
-    def _tool_transform_ir_jq(self, filter: str) -> dict:
+    def tool_transform_ir_jq(self, filter: str) -> dict:
         executable = self.executables.get("jq")
         if not executable:
             raise IRToolError("jq is not available in this environment.")
-        completed = self._run_command(
-            [executable, filter], input_text=json.dumps(self.candidate, ensure_ascii=False)
-        )
+        with tempfile.TemporaryDirectory(prefix="cppl-jq-") as workdir:
+            completed = self.run_command(
+                [executable, filter], input_text=json.dumps(self.candidate, ensure_ascii=False),
+                workdir=workdir,
+            )
         if completed.returncode != 0:
             raise IRToolError(f"jq failed: {completed.stderr.strip()[:2000]}")
         try:
@@ -425,18 +429,18 @@ class IRToolSession:
             raise IRToolError(f"jq returned invalid JSON: {exc}") from exc
         if not isinstance(transformed, list):
             raise IRToolError("jq output must be a JSON array.")
-        self._commit_candidate(transformed)
+        self.commit_candidate(transformed)
         return {**self._candidate_summary(), "executor": "jq"}
 
-    def _tool_search_context(self, pattern: str, target: str) -> dict:
+    def tool_search_context(self, pattern: str, target: str) -> dict:
         if not isinstance(pattern, str) or not pattern:
             raise IRToolError("pattern must be a non-empty string.")
         if target not in {"candidate", "task"}:
             raise IRToolError("target must be 'candidate' or 'task'.")
-        path = self.root / ("candidate.json" if target == "candidate" else "task_context.txt")
+        source = render_candidate(self.candidate) if target == "candidate" else self.task_context
         executable = self.executables.get("rg")
         if executable:
-            completed = self._run_command(
+            completed = self.run_command(
                 [
                     executable,
                     "-n",
@@ -446,8 +450,9 @@ class IRToolSession:
                     "100",
                     "--",
                     pattern,
-                    str(path),
-                ]
+                    "-",
+                ],
+                input_text=source,
             )
             if completed.returncode not in (0, 1):
                 raise IRToolError(f"rg failed: {completed.stderr.strip()[:2000]}")
@@ -457,42 +462,29 @@ class IRToolSession:
         except re.error as exc:
             raise IRToolError(f"Invalid regular expression: {exc}") from exc
         matches = []
-        for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
+        for number, line in enumerate(source.splitlines(), start=1):
             if expression.search(line):
                 matches.append(f"{number}:{line}")
                 if len(matches) >= 100:
                     break
         return {"matches": "\n".join(matches), "executor": "python"}
 
-    def _tool_diff_ir(self) -> dict:
-        executable = self.executables.get("diff")
-        if executable:
-            completed = self._run_command(
-                [
-                    executable,
-                    "-u",
-                    str(self.root / "baseline.json"),
-                    str(self.root / "candidate.json"),
-                ]
-            )
-            if completed.returncode not in (0, 1):
-                raise IRToolError(f"diff failed: {completed.stderr.strip()[:2000]}")
-            return {"diff": completed.stdout, "executor": "diff"}
-        before = (self.root / "baseline.json").read_text(encoding="utf-8").splitlines(True)
-        after = (self.root / "candidate.json").read_text(encoding="utf-8").splitlines(True)
+    def tool_diff_ir(self) -> dict:
+        before = render_candidate(self.baseline).splitlines(keepends=True)
+        after = render_candidate(self.candidate).splitlines(keepends=True)
         rendered = "".join(
             difflib.unified_diff(before, after, fromfile="baseline.json", tofile="candidate.json")
         )
         return {"diff": rendered, "executor": "python"}
 
-    def _tool_validate_ir(self) -> dict:
+    def tool_validate_ir(self) -> dict:
         _, _ = self._validate_candidate(self._typed_candidate(), False)
         return {"valid": True, **self._candidate_summary()}
 
-    def _tool_run_patterns(self) -> dict:
+    def tool_run_patterns(self) -> dict:
         return self._run_patterns_cached()
 
-    def _tool_submit_ir(self) -> dict:
+    def tool_submit_ir(self) -> dict:
         self._validate_candidate(self._typed_candidate(), False)
         pattern_result = (
             self._run_patterns_cached()
@@ -540,38 +532,14 @@ class IRToolSession:
             raise IRToolError("Every JSON-IR body entry must be an object.")
         return copy.deepcopy(self.candidate)
 
-    def _commit_candidate(self, candidate: list, *, initialize: bool = False) -> None:
+    def commit_candidate(self, candidate: list) -> None:
         if not isinstance(candidate, list):
             raise IRToolError("The JSON-IR candidate root must be an array.")
         encoded = _json_bytes(candidate)
         if len(encoded) > self.limits.max_candidate_bytes:
-            raise IRToolError(
-                f"Candidate is {len(encoded)} bytes; limit is {self.limits.max_candidate_bytes}."
-            )
+            raise IRToolError(f"Candidate is {len(encoded)} bytes; limit is {self.limits.max_candidate_bytes}.")
         self.candidate = copy.deepcopy(candidate)
-        self._write_json(self.root / "candidate.json", self.candidate)
-        if not initialize:
-            self.submitted = False
-
-    @staticmethod
-    def _write_json(path: Path, value: Any) -> None:
-        descriptor, temporary = tempfile.mkstemp(
-            prefix=f".{path.name}.", suffix=".tmp", dir=path.parent
-        )
-        try:
-            with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
-                stream.write(
-                    json.dumps(value, ensure_ascii=False, sort_keys=True, indent=2)
-                    + "\n"
-                )
-                stream.flush()
-                os.fsync(stream.fileno())
-            os.replace(temporary, path)
-        finally:
-            try:
-                os.unlink(temporary)
-            except FileNotFoundError:
-                pass
+        self.submitted = False
 
     def _candidate_summary(self) -> dict[str, Any]:
         return {
@@ -581,8 +549,8 @@ class IRToolSession:
             else hashlib.sha256(_json_bytes(self.candidate)).hexdigest()[:16],
         }
 
-    def _run_command(
-        self, argv: list[str], *, input_text: str | None = None
+    def run_command(
+        self, argv: list[str], *, input_text: str, workdir: str | None = None
     ) -> subprocess.CompletedProcess[str]:
         timeout = self.limits.timeout_seconds
         if self.limits.deadline_monotonic is not None:
@@ -593,10 +561,10 @@ class IRToolSession:
         try:
             return subprocess.run(
                 argv,
-                cwd=self.root,
+                cwd=workdir,
                 env={"PATH": os.defpath, "LC_ALL": "C"},
                 input=input_text,
-                text=True,
+                encoding="utf-8",
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 timeout=timeout,
@@ -607,7 +575,7 @@ class IRToolSession:
                 f"Tool exceeded {timeout:.3g}s timeout."
             ) from exc
 
-    def _limit_payload(self, payload: dict[str, Any]) -> dict[str, Any]:
+    def limit_payload(self, payload: dict[str, Any]) -> dict[str, Any]:
         encoded = json.dumps(payload, ensure_ascii=False, default=str)
         if len(encoded) <= self.limits.max_output_chars:
             return payload

@@ -1,4 +1,4 @@
-"""Compatibility frontend for the LangGraph CPPL agent runtime."""
+"""Compatibility frontend for the CPPL agent runtime."""
 
 from __future__ import annotations
 
@@ -35,7 +35,7 @@ class CompileResult:
 
 
 class CompilerSession:
-    """Compatibility wrapper around the LangGraph compilation coordinator."""
+    """Compatibility wrapper around the CPPL compilation coordinator."""
 
     def __init__(
         self,
@@ -93,7 +93,7 @@ def compile_module(
     observer: CompileObserver | None = None,
     options: CompileOptions | None = None,
 ) -> CompileResult:
-    """Compile one module using the LangGraph Generator/Repair workflow."""
+    """Compile one module using the CPPL generation and repair workflow."""
     try:
         report = CompilationCoordinator(agent_config, observer=observer).compile(
             [mod],

@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional
 
-from ..env import resolve_env_value, resolve_llm_generation_kwargs
+from ..env import resolve_env_value
 from ..ir.errors import CircuitPPLError
 
 
@@ -64,11 +64,8 @@ class AgentConfig:
     max_tool_output_chars: Optional[int] = None
 
     def resolve(self) -> "ResolvedAgentConfig":
-        """Merge Python overrides with CPPL_AGENT_* and existing LLM defaults."""
-        llm_kwargs = resolve_llm_generation_kwargs()
-        generation_kwargs = dict(llm_kwargs)
-        if self.generation_kwargs:
-            generation_kwargs.update(self.generation_kwargs)
+        """Merge Python overrides with CPPL_AGENT_* settings."""
+        generation_kwargs = dict(self.generation_kwargs or {})
 
         legacy_output_tokens = int(generation_kwargs.pop("max_tokens", 12000))
         legacy_timeout = float(generation_kwargs.pop("timeout", 90))

@@ -6,17 +6,21 @@ build-backend = "setuptools.build_meta"
 name = "circuitppl"
 version = "0.1.0"
 description = "A Python DSL for hardware description with LLM-powered compilation"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 dependencies = [
-    "langchain-core>=1,<2",
+    "deepagents==0.7.48",
+    "langchain>=1.5.3,<2",
+    "langchain-core>=1.9.2,<2",
+    "python-dotenv>=1,<2",
     "langchain-openai>=1,<2",
     "langchain-anthropic>=1,<2",
-    "langgraph>=1,<2",
-    "langgraph-checkpoint-sqlite>=3,<4",
     "pydantic>=2.7,<3",
     "pycde==0.9.1.dev146",
     "termcolor<3",
 ]
+
+[project.scripts]
+circuitppl = "cppl.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["cppl*"]

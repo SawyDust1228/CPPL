@@ -1,4 +1,4 @@
-"""LangGraph workflow for generating and repairing one CPPL module."""
+"""Compilation workflow for generating and repairing one CPPL module."""
 
 from __future__ import annotations
 
@@ -9,20 +9,13 @@ import re
 import time
 from typing import Callable, Optional, TypedDict
 
-from langgraph.graph import END, START, StateGraph
-from langchain_core.exceptions import OutputParserException
-
 from .backend import BackendResponse, LLMBackend
 from .cache import ModuleCache
 from .context import (
-    JSON_OUTPUT_PARSER,
     build_agent_context,
-    build_requirement_compression_context,
     estimate_tokens,
-    requirement_chunks,
 )
 from .models import (
-    ContextBudgetError,
     DiagnosticPacket,
     GenerationBudgetError,
     ModuleCompileReport,
@@ -52,28 +45,19 @@ from ..harness.schema import IRSchemaError, validate_ir_body
 
 
 def extract_json_array(text: str) -> list:
-    """Parse one JSON array using LangChain's JSON output parser."""
+    """Parse one complete JSON array, optionally enclosed in a Markdown fence."""
     stripped = text.strip()
     fenced = re.search(r"```(?:json)?\s*\n?(.*?)```", stripped, re.DOTALL)
     if fenced:
         stripped = fenced.group(1).strip()
     elif stripped.startswith("```"):
-        raise OutputParserException(
-            "Markdown JSON fence is incomplete; response was likely truncated.",
-            llm_output=text,
-        )
+        raise ValueError("Markdown JSON fence is incomplete; response was likely truncated.")
     if not stripped.startswith("[") or not stripped.endswith("]"):
-        raise OutputParserException(
-            "The response must contain one complete JSON array.",
-            llm_output=text,
-        )
+        raise ValueError("The response must contain one complete JSON array.")
     try:
-        json.loads(stripped)
+        value = json.loads(stripped)
     except json.JSONDecodeError as exc:
-        raise OutputParserException(
-            f"Invalid JSON array: {exc}", llm_output=text
-        ) from exc
-    value = JSON_OUTPUT_PARSER.parse(stripped)
+        raise ValueError(f"Invalid JSON array: {exc}") from exc
     if not isinstance(value, list):
         raise ValueError("response root must be a JSON array")
     return value
@@ -214,10 +198,10 @@ class ModuleAgentState(TypedDict, total=False):
     preplaced: list[InstanceCall]
     deferred: list[InstanceCall]
     ports: dict
-    description_override: Optional[str]
     candidate: Optional[list]
     diagnostic: Optional[DiagnosticPacket]
     system_prompt: str
+    context_input_tokens: int
     user_prompt: str
     response_text: str
     tool_pattern_hashes: tuple[str, ...]
@@ -234,10 +218,12 @@ def invoke_generation_backend(
     output_tokens: int | None = None,
     tool_session: IRToolSession | None = None,
     tool_mode: str = "auto",
+    repair_read_only: bool = False,
 ):
+    repair_read_only = repair_read_only and tool_mode == "auto"
     tool_enabled = getattr(backend, "generate_with_tools", None)
     fallback_reason = ""
-    if tool_session is not None and tool_mode != "off":
+    if tool_session is not None and tool_mode != "off" and not repair_read_only:
         if callable(tool_enabled):
             return tool_enabled(
                 system_prompt,
@@ -250,8 +236,17 @@ def invoke_generation_backend(
                 "The configured LLM backend does not implement tool calling."
             )
         fallback_reason = "backend tool calling is unavailable"
+    direct = getattr(backend, "generate_direct", None)
     structured = getattr(backend, "generate_structured", None)
-    if callable(structured):
+    if tool_session is not None and callable(direct):
+        if repair_read_only:
+            response = direct(
+                system_prompt, user_prompt, tool_session,
+                output_tokens=output_tokens, allow_contract_reads=True,
+            )
+        else:
+            response = direct(system_prompt, user_prompt, tool_session, output_tokens=output_tokens)
+    elif callable(structured):
         response = structured(
             system_prompt, user_prompt, output_tokens=output_tokens
         )
@@ -264,8 +259,8 @@ def invoke_generation_backend(
     return response
 
 
-class ModuleAgentGraph:
-    """Compiled LangGraph state machine for one module compilation."""
+class ModuleCompiler:
+    """Compile, validate, and repair one module."""
 
     def __init__(
         self,
@@ -280,9 +275,8 @@ class ModuleAgentGraph:
         self.cache = cache
         self.max_simulation_attempts = max_simulation_attempts
         self.events = events
-        self.graph = self._build_graph().compile()
 
-    def _validate_candidate(
+    def validate_candidate(
         self,
         state: ModuleAgentState,
         module_dict: dict,
@@ -308,7 +302,7 @@ class ModuleAgentGraph:
             widths=widths,
         )
 
-    def _materialize(
+    def materialize(
         self,
         state: ModuleAgentState,
         body: list,
@@ -353,13 +347,13 @@ class ModuleAgentGraph:
             "ports": state["ports"],
             "body": full_body,
         }
-        return module_dict, self._validate_candidate(
+        return module_dict, self.validate_candidate(
             state,
             module_dict,
             run_patterns_enabled=run_patterns_enabled,
         )
 
-    def _initialize(self, state: ModuleAgentState) -> dict:
+    def initialize(self, state: ModuleAgentState) -> dict:
         mod = state["mod"]
         report = ModuleCompileReport(
             module_name=mod.name,
@@ -378,13 +372,12 @@ class ModuleAgentGraph:
             "ports": build_ports_dict(mod),
             "candidate": None,
             "diagnostic": None,
-            "description_override": None,
             "tool_pattern_hashes": (),
             "pattern_results": {},
             "force_direct_generation": False,
         }
 
-    def _check_budget(self, state: ModuleAgentState) -> None:
+    def check_budget(self, state: ModuleAgentState) -> None:
         report = state["report"]
         elapsed = time.monotonic() - state["started"]
         tokens = report.input_tokens_estimate + report.output_tokens_estimate
@@ -401,7 +394,7 @@ class ModuleAgentGraph:
                 f"{self.config.max_module_tokens} token generation budget"
             )
 
-    def _lookup_cache(self, state: ModuleAgentState) -> dict:
+    def lookup_cache(self, state: ModuleAgentState) -> dict:
         report = state["report"]
         module_name = state["mod"].name
         self.events.emit(
@@ -436,7 +429,7 @@ class ModuleAgentGraph:
 
         def validate(module_dict: dict) -> None:
             nonlocal patterns_checked
-            patterns_checked = self._validate_candidate(state, module_dict)
+            patterns_checked = self.validate_candidate(state, module_dict)
 
         cached = self.cache.load(key, validate)
         if cached is not None:
@@ -467,105 +460,32 @@ class ModuleAgentGraph:
         )
         return {"cache_key": key, "report": report, "route": "build"}
 
-    def _build_context(self, state: ModuleAgentState) -> dict:
+    def build_context(self, state: ModuleAgentState) -> dict:
         report = state["report"]
-        try:
-            context = build_agent_context(
-                state["mod"],
-                state["preplaced"],
-                state["deferred"],
-                self.config,
-                candidate=state.get("candidate"),
-                diagnostic=state.get("diagnostic"),
-                description_override=state.get("description_override"),
-            )
-        except ContextBudgetError as exc:
-            if state.get("description_override") is not None:
-                return self._failure(state, exc)
-            report.status = "compressing"
-            self.events.emit(
-                "compress",
-                module_name=state["mod"].name,
-                stage="compressing",
-                message="requirements exceed context budget",
-            )
-            return {"report": report, "route": "compress"}
-        report.input_tokens_estimate += context.input_tokens_estimate
+        context = build_agent_context(
+            state["mod"],
+            state["preplaced"],
+            state["deferred"],
+            candidate=state.get("candidate"),
+            diagnostic=state.get("diagnostic"),
+        )
+        estimated_input = min(context.input_tokens_estimate, self.config.input_budget_tokens)
+        report.input_tokens_estimate += estimated_input
         report.validation_stage = "context_built"
-        report.compression_events.extend(context.compression_events)
         return {
             "report": report,
+            "context_input_tokens": estimated_input,
             "system_prompt": context.system_prompt,
             "user_prompt": context.user_prompt,
             "route": "generate",
         }
 
-    def _compress(self, state: ModuleAgentState) -> dict:
-        report = state["report"]
-        compressed: list[tuple[str, list[str]]] = []
-        try:
-            for source, text in requirement_chunks(state["mod"].docstring, self.config):
-                self._check_budget(state)
-                context = build_requirement_compression_context(source, text, self.config)
-                response = self.backend_factory().generate(
-                    context.system_prompt,
-                    context.user_prompt,
-                    output_tokens=min(self.config.output_tokens, 2000),
-                )
-                report.compression_calls += 1
-                report.transport_retries += response.transport_retries
-                report.model_turns += response.model_turns
-                report.input_tokens_estimate += context.input_tokens_estimate
-                report.input_tokens_estimate += response.extra_input_tokens_estimate
-                report.output_tokens_estimate += (
-                    response.output_tokens_estimate or estimate_tokens(response.text)
-                )
-                payload = JSON_OUTPUT_PARSER.parse(response.text)
-                if not isinstance(payload, dict) or payload.get("sources") != [source]:
-                    raise ContextBudgetError(
-                        f"Requirement compression did not preserve source {source}."
-                    )
-                requirements = payload.get("requirements")
-                if (
-                    not isinstance(requirements, list)
-                    or not requirements
-                    or any(not isinstance(item, str) or not item.strip() for item in requirements)
-                ):
-                    raise ContextBudgetError(
-                        f"Requirement compression for {source} returned no usable requirements."
-                    )
-                compressed.append((source, [item.strip() for item in requirements]))
-        except Exception as exc:
-            return self._failure(state, exc)
-
-        lines: list[str] = []
-        seen: set[tuple[str, str]] = set()
-        for source, requirements in compressed:
-            for requirement in requirements:
-                key = (source, requirement)
-                if key not in seen:
-                    lines.append(f"[{source}] {requirement}")
-                    seen.add(key)
-        if not lines:
-            return self._failure(
-                state,
-                ContextBudgetError(
-                    f"Module '{state['mod'].name}' requirements could not be compressed."
-                ),
-            )
-        report.compression_events.append("requirements_compressed_with_source_coverage")
-        return {
-            "description_override": "\n".join(lines),
-            "report": report,
-            "route": "build",
-        }
-
-    def _generate(self, state: ModuleAgentState) -> dict:
+    def generate(self, state: ModuleAgentState) -> dict:
         report = state["report"]
         try:
-            self._check_budget(state)
+            self.check_budget(state)
         except GenerationBudgetError as exc:
-            return self._failure(state, exc)
+            return self.failure(state, exc)
         generation_call = report.attempts + 1
         report.attempts = generation_call
         report.status = "generating" if generation_call == 1 else "repairing"
@@ -612,7 +532,7 @@ class ModuleAgentGraph:
         try:
             def validate_tool_candidate(body: list[dict], run_patterns_now: bool):
                 validated = validate_ir_body(body)
-                return self._materialize(
+                return self.materialize(
                     state,
                     validated,
                     run_patterns_enabled=run_patterns_now,
@@ -675,11 +595,9 @@ class ModuleAgentGraph:
                         state["system_prompt"],
                         state["user_prompt"],
                         tool_session=tool_session,
-                        tool_mode=(
-                            "off"
-                            if state.get("force_direct_generation")
-                            and self.config.tool_mode == "auto"
-                            else self.config.tool_mode
+                        tool_mode=self.config.tool_mode,
+                        repair_read_only=(
+                            bool(state.get("force_direct_generation")) and self.config.tool_mode == "auto"
                         ),
                     )
                 finally:
@@ -692,8 +610,12 @@ class ModuleAgentGraph:
                     pattern_results = tool_session.pattern_results
         except Exception as exc:
             merge_tool_stats()
-            return self._failure(state, exc)
+            return self.failure(state, exc)
         report.transport_retries += response.transport_retries
+        report.compression_calls += response.compression_calls
+        report.compression_events.extend(response.context_events)
+        if response.input_tokens_estimate is not None:
+            report.input_tokens_estimate += response.input_tokens_estimate - state["context_input_tokens"]
         report.model_turns += response.model_turns
         report.input_tokens_estimate += response.extra_input_tokens_estimate
         report.output_tokens_estimate += (
@@ -703,9 +625,9 @@ class ModuleAgentGraph:
         if response.tool_fallback_reason:
             report.tool_fallback_reason = response.tool_fallback_reason
         try:
-            self._check_budget(state)
+            self.check_budget(state)
         except GenerationBudgetError as exc:
-            return self._failure(state, exc)
+            return self.failure(state, exc)
         report.status = "validating"
         report.validation_stage = "candidate_validation"
         self.events.emit(
@@ -724,7 +646,7 @@ class ModuleAgentGraph:
             "route": "validate",
         }
 
-    def _validate(self, state: ModuleAgentState) -> dict:
+    def validate(self, state: ModuleAgentState) -> dict:
         report = state["report"]
         candidate: list | None = None
         candidate_was_pattern_checked = False
@@ -736,15 +658,15 @@ class ModuleAgentGraph:
             cached_pattern_result = pattern_results.get(digest)
             candidate_was_pattern_checked = cached_pattern_result is not None
             if cached_pattern_result is None:
-                module_dict, patterns_checked = self._materialize(state, candidate)
+                module_dict, patterns_checked = self.materialize(state, candidate)
             elif cached_pattern_result[0]:
-                module_dict, _ = self._materialize(
+                module_dict, _ = self.materialize(
                     state, candidate, run_patterns_enabled=False
                 )
                 patterns_checked = cached_pattern_result[1]
             else:
                 raise PatternMismatch(cached_pattern_result[2])
-        except (OutputParserException, IRSchemaError, ValueError, CircuitPPLError) as exc:
+        except (IRSchemaError, ValueError, CircuitPPLError) as exc:
             simulation_failure = isinstance(exc, PatternMismatch)
             if simulation_failure:
                 if not candidate_was_pattern_checked:
@@ -764,7 +686,7 @@ class ModuleAgentGraph:
                 simulation_failure
                 and report.simulation_attempts >= self.max_simulation_attempts
             ):
-                return self._failure(state, exc, candidate=candidate or [])
+                return self.failure(state, exc, candidate=candidate or [])
             next_simulation_attempt = min(
                 report.simulation_attempts + 1, self.max_simulation_attempts
             )
@@ -792,7 +714,7 @@ class ModuleAgentGraph:
                     attempt=report.attempts + 1,
                     message=(
                         "same diagnostic repeated three times; next generation "
-                        "will bypass tools"
+                        "will skip IR editing tools"
                     ),
                 )
             return {
@@ -843,7 +765,7 @@ class ModuleAgentGraph:
             "route": "done",
         }
 
-    def _failure(
+    def failure(
         self,
         state: ModuleAgentState,
         exc: Exception,
@@ -882,49 +804,14 @@ class ModuleAgentGraph:
             update["candidate"] = candidate
         return update
 
-    @staticmethod
-    def _route(state: ModuleAgentState) -> str:
-        return state["route"]
-
-    def _build_graph(self) -> StateGraph:
-        graph = StateGraph(ModuleAgentState)
-        graph.add_node("initialize", self._initialize)
-        graph.add_node("lookup_cache", self._lookup_cache)
-        graph.add_node("build_context", self._build_context)
-        graph.add_node("compress_requirements", self._compress)
-        graph.add_node("invoke_generation_chain", self._generate)
-        graph.add_node("parse_and_validate", self._validate)
-        graph.add_edge(START, "initialize")
-        graph.add_edge("initialize", "lookup_cache")
-        graph.add_conditional_edges(
-            "lookup_cache", self._route, {"build": "build_context", "done": END}
-        )
-        graph.add_conditional_edges(
-            "build_context",
-            self._route,
-            {"compress": "compress_requirements", "generate": "invoke_generation_chain", "done": END},
-        )
-        graph.add_conditional_edges(
-            "compress_requirements",
-            self._route,
-            {"build": "build_context", "done": END},
-        )
-        graph.add_conditional_edges(
-            "invoke_generation_chain",
-            self._route,
-            {"validate": "parse_and_validate", "done": END},
-        )
-        graph.add_conditional_edges(
-            "parse_and_validate", self._route, {"repair": "build_context", "done": END}
-        )
-        return graph
-
-    def invoke(self, state: ModuleAgentState, config: dict | None = None) -> ModuleAgentState:
-        return self.graph.invoke(state, config=config)
-
-    def batch(
-        self,
-        states: list[ModuleAgentState],
-        config: dict | None = None,
-    ) -> list[ModuleAgentState]:
-        return self.graph.batch(states, config=config)
+    def invoke(self, initial: ModuleAgentState) -> ModuleAgentState:
+        state = initial.copy()
+        state.update(self.initialize(state))
+        state.update(self.lookup_cache(state))
+        while state["route"] != "done":
+            state.update(self.build_context(state))
+            if state["route"] == "generate":
+                state.update(self.generate(state))
+            if state["route"] == "validate":
+                state.update(self.validate(state))
+        return state

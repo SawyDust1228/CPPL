@@ -1,4 +1,4 @@
-"""LangGraph coordinator for the complete CPPL agent system."""
+"""Coordinator for the complete CPPL agent system."""
 
 from __future__ import annotations
 
@@ -7,11 +7,10 @@ import time
 import hashlib
 import json
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from dataclasses import replace
 from typing import Callable, Iterable, TypedDict
 
-from langgraph.graph import END, START, StateGraph
-
-from .backend import LLMBackend, LangChainBackend
+from .backend import DeepAgentsBackend, LLMBackend
 from .cache import ModuleCache
 from .checkpoint import RunCheckpointStore
 from .models import (
@@ -22,7 +21,7 @@ from .models import (
     ModuleCompileReport,
     ResolvedAgentConfig,
 )
-from .worker import ModuleAgentGraph, ModuleAgentState, build_stub_modules
+from .worker import ModuleCompiler, ModuleAgentState, build_stub_modules
 from .hierarchy import (
     HierarchyPlan,
     build_hierarchy_plan,
@@ -43,7 +42,7 @@ from ..ir.parser import parse_design
 from ..ir.validator import validate_design
 
 
-class _LazyBackend:
+class LazyBackend:
     """Avoid constructing a provider client when all modules hit the cache."""
 
     def __init__(
@@ -99,7 +98,7 @@ class CompilationState(TypedDict, total=False):
 
 
 class CompilationCoordinator:
-    """Compile a module dependency DAG using nested LangGraph workflows."""
+    """Compile a module dependency DAG with bounded concurrency."""
 
     def __init__(
         self,
@@ -110,19 +109,20 @@ class CompilationCoordinator:
         observer: CompileObserver | None = None,
     ) -> None:
         self.config = (config or AgentConfig()).resolve()
-        self._backend_factory = backend_factory or LangChainBackend
+        self._backend_factory = backend_factory or DeepAgentsBackend
         self._model_identity = model_identity
         self._observer = observer
 
-    def _build_graph(
+    def compile_design(
         self,
-        module_graph: ModuleAgentGraph,
+        module_compiler: ModuleCompiler,
         cache: ModuleCache,
         events: CompileEventEmitter,
         checkpoints: RunCheckpointStore,
         run_key: str,
         resume: bool,
-    ):
+        modules: list[ModuleDef],
+    ) -> CompilationReport:
         def initialize(state: CompilationState) -> dict:
             modules = state["modules"]
             started = time.monotonic()
@@ -238,7 +238,7 @@ class CompilationCoordinator:
                 if saved and saved.get("status") == "success":
                     cached_module = cache.load(
                         semantic_key,
-                        lambda value: module_graph._validate_candidate(
+                        lambda value: module_compiler.validate_candidate(
                             module_input, value
                         ),
                     )
@@ -262,15 +262,7 @@ class CompilationCoordinator:
                                 validation_stage="published",
                             )
                         }
-                return module_graph.invoke(
-                    module_input,
-                    config={
-                        # Static repair calls are bounded by time/token budgets rather
-                        # than max_retries, so the graph recursion ceiling must not
-                        # become an accidental syntax-retry limit.
-                        "recursion_limit": 10000
-                    },
-                )
+                return module_compiler.invoke(module_input)
 
             with ThreadPoolExecutor(max_workers=self.config.max_parallelism) as pool:
                 while pending or running:
@@ -500,20 +492,12 @@ class CompilationCoordinator:
                 )
             return {"reports": reports, "result": result, "route": "done"}
 
-        def route(state: CompilationState) -> str:
-            return state["route"]
-
-        graph = StateGraph(CompilationState)
-        graph.add_node("initialize", initialize)
-        graph.add_node("compile_hierarchy", compile_hierarchy)
-        graph.add_node("validate_complete_design", finalize)
-        graph.add_edge(START, "initialize")
-        graph.add_conditional_edges(
-            "initialize", route, {"compile": "compile_hierarchy", "done": END}
-        )
-        graph.add_edge("compile_hierarchy", "validate_complete_design")
-        graph.add_edge("validate_complete_design", END)
-        return graph.compile()
+        state: CompilationState = {"modules": modules}
+        state.update(initialize(state))
+        if state["route"] == "compile":
+            state.update(compile_hierarchy(state))
+            state.update(finalize(state))
+        return state["result"]
 
     def compile(
         self,
@@ -540,15 +524,17 @@ class CompilationCoordinator:
             max_retries = configured_simulation_attempts
         if max_retries <= 0:
             raise ValueError("max_retries/max_simulation_attempts must be positive")
+        config = self.config
         if options.module_deadline_seconds is not None:
-            object.__setattr__(
-                self.config, "module_deadline_seconds", options.module_deadline_seconds
-            )
+            config = replace(config, module_deadline_seconds=options.module_deadline_seconds)
         modules = list(mods)
         identity = self._model_identity
         if identity is None:
-            identity = LangChainBackend.peek_model_identity()
-        cache = ModuleCache(self.config, identity)
+            identify = getattr(self._backend_factory, "peek_model_identity", None)
+            identity = identify() if modules and callable(identify) else {
+                "backend": getattr(self._backend_factory, "__qualname__", type(self._backend_factory).__qualname__),
+            }
+        cache = ModuleCache(config, identity)
         design_payload = {
             "modules": [cache.build_module_contract(mod) for mod in modules],
             "model": identity,
@@ -558,35 +544,23 @@ class CompilationCoordinator:
         ).hexdigest()[:24]
         run_key = f"{options.run_id or 'design'}:{design_hash}"
         checkpoints = RunCheckpointStore(
-            self.config.checkpoint_path, self.config.checkpoint_enabled
+            config.checkpoint_path, config.checkpoint_enabled
         )
         observer = self._observer
         if observer is None:
-            observer = TerminalCompileUI() if self.config.log_enabled else NullCompileObserver()
+            observer = TerminalCompileUI() if config.log_enabled else NullCompileObserver()
         events = CompileEventEmitter(observer)
-        backend = _LazyBackend(self.config, self._backend_factory)
-        module_graph = ModuleAgentGraph(
-            self.config,
+        backend = LazyBackend(config, self._backend_factory)
+        module_compiler = ModuleCompiler(
+            config,
             backend.get,
             cache,
             max_retries,
             events,
         )
-        graph = self._build_graph(
-            module_graph,
-            cache,
-            events,
-            checkpoints,
-            run_key,
-            options.resume,
-        )
         try:
-            final_state = graph.invoke(
-                {"modules": modules},
-                config={
-                    "max_concurrency": self.config.max_parallelism,
-                    "recursion_limit": max(25, len(modules) * 3 + 10),
-                },
+            return self.compile_design(
+                module_compiler, cache, events, checkpoints, run_key, options.resume, modules
             )
         except Exception as exc:
             events.emit(
@@ -595,4 +569,3 @@ class CompilationCoordinator:
                 message=f"{type(exc).__name__}: {str(exc)[:240]}",
             )
             raise
-        return final_state["result"]

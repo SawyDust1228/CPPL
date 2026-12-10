@@ -3,12 +3,7 @@
 import json
 
 import pytest
-from langchain_core.exceptions import OutputParserException
 
-from cppl.env import (
-    resolve_llm_generation_kwargs,
-    resolve_llm_model_config,
-)
 from cppl.frontend.types import In, Out
 from cppl.frontend.module import module, ModuleDef, PortInfo, InstanceCall
 from cppl.agents.worker import (
@@ -65,15 +60,15 @@ class TestIRSchemaDiagnostics:
         assert arr[0]["op"] == "output"
 
     def test_invalid_json_raises(self):
-        with pytest.raises(OutputParserException):
+        with pytest.raises(ValueError):
             extract_json_array("this is not json")
 
     def test_truncated_json_raises(self):
-        with pytest.raises(OutputParserException, match="complete JSON array"):
+        with pytest.raises(ValueError, match="complete JSON array"):
             extract_json_array('[{"op":"output"}')
 
     def test_incomplete_fence_raises(self):
-        with pytest.raises(OutputParserException, match="fence is incomplete"):
+        with pytest.raises(ValueError, match="fence is incomplete"):
             extract_json_array('```json\n[{"op":"output"}]')
 
 
@@ -119,10 +114,10 @@ class TestPromptBuilding:
             """out = a + b."""
             pass
 
-        prompt = build_user_prompt(Adder)
-        assert "Adder" in prompt
-        assert "a: input, width 8" in prompt
-        assert "out = a + b." in prompt
+        prompt = json.loads(build_user_prompt(Adder))
+        assert prompt["module"] == "Adder"
+        assert prompt["ports"][0] == {"name": "a", "direction": "input", "width": 8, "type": "bits"}
+        assert prompt["requirements"] == "out = a + b."
 
     def test_system_prompt_not_empty(self):
         assert len(SYSTEM_PROMPT) > 100
@@ -166,13 +161,12 @@ class TestPromptWithInstances:
             adder8_out = Adder8(op_a, op_b)
             return f"res = {adder8_out} when op_code is 00. zero = 1 when res is 0."
 
-        prompt = build_user_prompt(ALU)
-        assert "Pre-defined instance operations" in prompt
-        assert "Instance of 'Adder8'" in prompt
-        assert "Adder8(a=op_a, b=op_b)" in prompt
-        assert "adder8_out (width 8)" in prompt
-        assert "output port 'out'" in prompt
-        assert "Do NOT include any instance operations" in prompt
+        prompt = json.loads(build_user_prompt(ALU))
+        instance, = prompt["instances"]
+        assert instance["placement"] == "already_preplaced"
+        assert instance["module"] == "Adder8"
+        assert instance["args"] == {"a": "op_a", "b": "op_b"}
+        assert instance["outputs"] == [{"id": "adder8_out", "port": "out", "width": 8, "type": "bits"}]
 
     def test_user_prompt_no_instances(self):
         @module
@@ -180,8 +174,8 @@ class TestPromptWithInstances:
             """out = a."""
             pass
 
-        prompt = build_user_prompt(Simple)
-        assert "Pre-defined instance operations" not in prompt
+        prompt = json.loads(build_user_prompt(Simple))
+        assert not prompt["instances"]
 
 
 # -----------------------------------------------------------------------
@@ -250,83 +244,3 @@ class TestInstanceOps:
         )
         stubs = build_stub_modules([inst1, inst2])
         assert len(stubs) == 1
-
-
-class TestLLMModelConfig:
-    def test_resolve_generic_llm_env(self, monkeypatch):
-        monkeypatch.setenv("LLM_PROVIDER", "openai")
-        monkeypatch.setenv("LLM_MODEL", "gpt-4.1")
-        monkeypatch.setenv("LLM_API_KEY", "test-key")
-        monkeypatch.setenv("LLM_BASE_URL", "https://example.com/v1")
-
-        config = resolve_llm_model_config()
-
-        assert config is not None
-        assert config.provider == "openai"
-        assert config.model == "gpt-4.1"
-        assert config.api_key == "test-key"
-        assert config.base_url == "https://example.com/v1"
-
-    def test_resolve_provider_prefixes_bare_model(self, monkeypatch):
-        monkeypatch.setenv("LLM_PROVIDER", "openai")
-        monkeypatch.setenv("LLM_MODEL", "qwen3.6-plus")
-
-        config = resolve_llm_model_config()
-
-        assert config is not None
-        assert config.provider == "openai"
-        assert config.model == "qwen3.6-plus"
-
-    def test_resolve_provider_specific_env(self, monkeypatch):
-        monkeypatch.delenv("LLM_MODEL", raising=False)
-        monkeypatch.delenv("LLM_API_KEY", raising=False)
-        monkeypatch.delenv("LLM_BASE_URL", raising=False)
-        monkeypatch.setenv("LLM_PROVIDER", "deepseek")
-        monkeypatch.setenv("DEEPSEEK_MODEL", "deepseek/deepseek-chat")
-        monkeypatch.setenv("DEEPSEEK_API_KEY", "deepseek-key")
-        monkeypatch.setenv("DEEPSEEK_BASE_URL", "https://api.deepseek.com")
-
-        config = resolve_llm_model_config()
-
-        assert config is not None
-        assert config.provider == "deepseek"
-        assert config.model == "deepseek-chat"
-        assert config.api_key == "deepseek-key"
-        assert config.base_url == "https://api.deepseek.com"
-
-    def test_model_prefix_conflict_is_rejected(self, monkeypatch):
-        monkeypatch.setenv("LLM_PROVIDER", "anthropic")
-        monkeypatch.setenv("LLM_MODEL", "openai/gpt-4.1")
-
-        with pytest.raises(ValueError, match="conflicts"):
-            resolve_llm_model_config()
-
-    def test_bare_model_defaults_to_openai(self, monkeypatch):
-        monkeypatch.delenv("LLM_PROVIDER", raising=False)
-        monkeypatch.setenv("LLM_MODEL", "gpt-4.1")
-
-        config = resolve_llm_model_config()
-
-        assert config is not None
-        assert config.provider == "openai"
-        assert config.model == "gpt-4.1"
-
-
-class TestLLMGenerationKwargs:
-    def test_default_generation_kwargs_empty(self, monkeypatch):
-        monkeypatch.delenv("LLM_TEMPERATURE", raising=False)
-        monkeypatch.delenv("LLM_TOP_P", raising=False)
-        monkeypatch.delenv("LLM_REASONING_EFFORT", raising=False)
-
-        assert resolve_llm_generation_kwargs() == {}
-
-    def test_generation_kwargs_from_env(self, monkeypatch):
-        monkeypatch.setenv("LLM_TEMPERATURE", "1")
-        monkeypatch.setenv("LLM_TOP_P", "0.95")
-        monkeypatch.setenv("LLM_REASONING_EFFORT", "none")
-
-        assert resolve_llm_generation_kwargs() == {
-            "temperature": 1.0,
-            "top_p": 0.95,
-            "reasoning_effort": "none",
-        }

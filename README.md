@@ -86,17 +86,14 @@ examples; they are executable tests rather than a formal proof for every input.
 
 ### Agent Runtime
 
-CPPL's complete agent system is implemented with LangChain and LangGraph.
-Every user-written `@module` is one atomic compilation boundary; the agent never
-splits it into hidden submodules. LangChain owns provider chat models, prompt
-pipelines, JSON parsing, and transport retries. A per-module LangGraph handles
-cache lookup, generation, validation, requirement compression, and repair loops;
-a deterministic hierarchy scheduler compiles the module DAG bottom-up, runs all
-dependency-ready siblings concurrently, publishes validated child artifacts, and
-then releases their parents for hierarchical validation. Validated results are cached by content under
-`.cppl/cache`, so compiling an unchanged design again requires no LLM calls.
+CPPL uses Deep Agents for model calls, context management and IR tool execution.
+Each module runs with an isolated virtual filesystem for its contract, conversation
+history and large tool results. The compiler schedules dependency-ready modules
+concurrently, validates and simulates candidate IR, and saves validated artifacts
+in `.cppl/cache`. The design-level SQLite checkpoints track resumable module
+compilation.
 
-Existing code continues to work. Optional runtime controls and reports are
+Optional runtime controls and reports are
 available through `AgentConfig`:
 
 ```python
@@ -174,17 +171,26 @@ design = Design(observer=MyObserver())
 
 ### Run the Demo
 
-**Install (editable / development mode):**
+Install with uv and Python 3.11 or later:
 
-```bash
-pip install -e .
+```console
+uv venv
+uv pip install -e .
 ```
 
-Run the example as a normal Python script:
+To build distribution artifacts, run `uv build`.
 
-```bash
-python examples/python/cppl_demo.py
+```console
+circuitppl examples/json/adder.json --mlir
+circuitppl examples/json/hierarchy.json --verilog --top Top -o top.v
+circuitppl examples/json/adder.json --validate-only --dump-widths
+circuitppl examples/python/cppl_demo.py --verilog
 ```
+
+Use `-` to read JSON IR from stdin. A Python input runs as a module and must
+expose a CPPL `Design` named `design`. Use `--design NAME` for a different
+variable and only run Python files you trust. Python DSL compilation uses the
+configured model. JSON IR validation and code generation work offline.
 
 ## JSON-IR Format
 
@@ -256,46 +262,28 @@ The `mem` op creates register-array memories with configurable read/write ports:
   bit from `data`, while `0` preserves the old stored bit
 - Generates CIRCT `seq.hlmem` ops, lowered to `sv.reg` arrays in Verilog
 
-## Dependencies
+## Model configuration
 
-- [LangChain](https://github.com/langchain-ai/langchain) — chat models and prompt pipelines
-- [LangGraph](https://github.com/langchain-ai/langgraph) — agent workflow orchestration
-- [pycde](https://github.com/llvm/circt) — Python CIRCT bindings for MLIR/Verilog emission
-- An LLM API key configured for your chosen provider
-
-### Environment Configuration
-
-Create a root `.env` file for your provider credentials and model selection.
-CircuitPPL reads LangChain model configuration from `.env`.
-
-Recommended generic variables:
+Set the model in the process environment or in the working directory's `.env`.
+For OpenAI, Azure OpenAI, Anthropic and Google Gemini, CPPL reads project credentials
+from that project file and passes them to the model. Process environment variables
+take precedence. Configure credentials for additional provider integrations in the
+process environment.
 
 ```dotenv
-LLM_PROVIDER=openai
-LLM_MODEL=openai/gpt-4.1
-LLM_API_KEY=your_api_key
-LLM_BASE_URL=https://api.openai.com/v1
+CPPL_AGENT_MODEL=openai:gpt-4.1
+OPENAI_API_KEY=your_api_key
 ```
 
-You can also use provider-specific variables when you prefer:
+For Anthropic, set an `anthropic:model-id` value and `ANTHROPIC_API_KEY`.
+For a compatible OpenAI endpoint, also set `OPENAI_BASE_URL`.
+See [Model providers](https://docs.langchain.com/oss/python/deepagents/models)
+for supported model identifiers. Optional compiler settings use the
+`CPPL_AGENT_` prefix. See `.env.example` for examples.
 
-```dotenv
-LLM_PROVIDER=deepseek
-DEEPSEEK_MODEL=deepseek/deepseek-chat
-DEEPSEEK_API_KEY=your_api_key
-DEEPSEEK_BASE_URL=https://api.deepseek.com
-```
-
-Notes:
-
-- `LLM_PROVIDER`, `LLM_MODEL`, `LLM_API_KEY`, and `LLM_BASE_URL` are the primary, provider-agnostic settings.
-- If `LLM_PROVIDER` is set, CircuitPPL also checks `${PROVIDER}_MODEL`, `${PROVIDER}_API_KEY`, and `${PROVIDER}_BASE_URL`.
-- Existing fallbacks like `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_BASE_URL`, and `OPENAI_BASE_URL` still work.
-- `LLM_MODEL` is required for DSL compilation.
-- `anthropic/*` models use `langchain-anthropic`; OpenAI and OpenAI-compatible
-  endpoints use `langchain-openai`. Non-OpenAI compatible providers must set a
-  base URL.
-- Optional generation overrides are available via `LLM_TEMPERATURE`, `LLM_TOP_P`, and `LLM_REASONING_EFFORT`. By default CircuitPPL does not force `temperature`, which avoids compatibility issues with models such as `gpt-5`.
+The compiler uses [Deep Agents](https://github.com/langchain-ai/deepagents) for
+agent execution and [PyCDE](https://github.com/llvm/circt) for MLIR and Verilog
+generation.
 
 ## Citation
 

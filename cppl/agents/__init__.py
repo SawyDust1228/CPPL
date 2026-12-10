@@ -1,4 +1,4 @@
-"""LangChain/LangGraph runtime for cacheable CPPL module compilation."""
+"""Deep Agents runtime for cacheable CPPL module compilation."""
 
 from .models import (
     AgentConfig,
@@ -10,7 +10,7 @@ from .models import (
     ModuleCompileReport,
 )
 from .runtime import CompilationCoordinator
-from .backend import LangChainBackend, LLMBackendError
+from .backend import DeepAgentsBackend, LLMBackendError
 from ..harness import CompileEvent, CompileObserver, TerminalCompileUI
 
 __all__ = [
@@ -22,7 +22,7 @@ __all__ = [
     "ContextBudgetError",
     "DiagnosticPacket",
     "ModuleCompileReport",
-    "LangChainBackend",
+    "DeepAgentsBackend",
     "LLMBackendError",
     "CompileEvent",
     "CompileObserver",

@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import time
 from concurrent.futures import ThreadPoolExecutor
-from pathlib import Path
 
 import pytest
 
@@ -69,7 +68,6 @@ def test_json_pointer_and_patch_subset_are_transactional():
 def test_tool_session_edits_only_its_candidate_and_reports_diff():
     initial = [{"op": "output", "args": {"out": "a"}}]
     session, _ = make_session(initial)
-    root = Path(session.root)
     try:
         result = session.execute(
             "patch_ir",
@@ -87,10 +85,8 @@ def test_tool_session_edits_only_its_candidate_and_reports_diff():
         assert diff["ok"]
         assert '-      "out": "a"' in diff["diff"]
         assert '+      "out": "b"' in diff["diff"]
-        assert root.exists()
     finally:
         session.close()
-    assert not root.exists()
 
 
 def test_failed_patch_does_not_mutate_candidate():
@@ -110,10 +106,10 @@ def test_failed_patch_does_not_mutate_candidate():
         session.close()
 
 
-def test_search_and_diff_have_python_fallbacks():
+def test_search_and_diff_work_without_external_executables():
     session, _ = make_session([{"op": "output", "args": {"out": "a"}}])
     try:
-        session.executables = {"jq": None, "rg": None, "diff": None}
+        session.executables = {}
         search = session.execute("search_context", {"pattern": "requires", "target": "task"})
         diff = session.execute("diff_ir", {})
 
@@ -263,7 +259,7 @@ def test_invalid_arguments_and_expired_deadline_are_structured_failures():
         session.close()
 
 
-def test_parallel_sessions_have_independent_temporary_candidates():
+def test_parallel_sessions_have_independent_candidates():
     def run(value):
         session, _ = make_session([])
         try:
@@ -271,16 +267,13 @@ def test_parallel_sessions_have_independent_temporary_candidates():
                 "replace_ir",
                 {"body": [{"op": "output", "args": {"out": value}}]},
             )
-            return str(session.root), result, session.candidate
+            return result, session.candidate
         finally:
             session.close()
 
     with ThreadPoolExecutor(max_workers=2) as executor:
         first, second = executor.map(run, ("a", "b"))
 
-    assert first[0] != second[0]
-    assert first[1]["ok"] and second[1]["ok"]
-    assert first[2][0]["args"]["out"] == "a"
-    assert second[2][0]["args"]["out"] == "b"
-    assert not Path(first[0]).exists()
-    assert not Path(second[0]).exists()
+    assert first[0]["ok"] and second[0]["ok"]
+    assert first[1][0]["args"]["out"] == "a"
+    assert second[1][0]["args"]["out"] == "b"
