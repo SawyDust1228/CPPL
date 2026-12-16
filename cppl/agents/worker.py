@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
+from dataclasses import dataclass, replace
 import hashlib
 import json
 import re
@@ -13,6 +13,7 @@ from .backend import BackendResponse, LLMBackend
 from .cache import ModuleCache
 from .context import (
     build_agent_context,
+    direct_system_prompt,
     estimate_tokens,
 )
 from .models import (
@@ -37,9 +38,10 @@ from ..ir.errors import (
     ValidationError,
     issues_from_errors,
 )
+from ..ir.models import Module
 from ..ir.parser import parse_design
 from ..harness.schema import IRSchemaError, validate_ir_body
-from ..verification.infer import infer_widths
+from ..verification.infer import ValueInfo, infer_widths
 from ..verification.patterns import run_patterns
 from ..verification.validator import validate_design
 
@@ -184,6 +186,19 @@ def diagnostic_from_exception(
     )
 
 
+@dataclass(frozen=True)
+class CheckedCandidate:
+    """Static checks are reusable only within one module and dependency snapshot."""
+
+    module_dict: dict
+    modules: list[Module]
+    widths: dict[str, dict[str, ValueInfo]]
+    digest: str
+
+    def simulate(self, mod: ModuleDef) -> int:
+        return run_patterns(self.modules, mod.name, mod.patterns, widths=self.widths)
+
+
 class ModuleAgentState(TypedDict, total=False):
     mod: ModuleDef
     dependency_modules: list[dict]
@@ -194,7 +209,6 @@ class ModuleAgentState(TypedDict, total=False):
     dependency_hashes: dict[str, str]
     report: ModuleCompileReport
     started: float
-    cache_key: str
     preplaced: list[InstanceCall]
     deferred: list[InstanceCall]
     ports: dict
@@ -204,7 +218,7 @@ class ModuleAgentState(TypedDict, total=False):
     context_input_tokens: int
     user_prompt: str
     response_text: str
-    tool_pattern_hashes: tuple[str, ...]
+    checked_candidate: CheckedCandidate | None
     pattern_results: dict[str, tuple[bool, int, str]]
     ppa_feedback: dict
     force_direct_generation: bool
@@ -237,6 +251,7 @@ def invoke_generation_backend(
                 "The configured LLM backend does not implement tool calling."
             )
         fallback_reason = "backend tool calling is unavailable"
+    system_prompt = direct_system_prompt(system_prompt)
     direct = getattr(backend, "generate_direct", None)
     structured = getattr(backend, "generate_structured", None)
     if tool_session is not None and callable(direct):
@@ -277,13 +292,9 @@ class ModuleCompiler:
         self.max_simulation_attempts = max_simulation_attempts
         self.events = events
 
-    def validate_candidate(
-        self,
-        state: ModuleAgentState,
-        module_dict: dict,
-        *,
-        run_patterns_enabled: bool = True,
-    ) -> int:
+    def _check_module(
+        self, state: ModuleAgentState, module_dict: dict, digest: str = "",
+    ) -> CheckedCandidate:
         dependency_modules = state.get("dependency_modules", [])
         real_names = {module["name"] for module in dependency_modules}
         stubs = [
@@ -293,23 +304,16 @@ class ModuleCompiler:
         ]
         modules = parse_design(stubs + dependency_modules + [module_dict])
         validate_design(modules)
-        widths = infer_widths(modules)
-        if not run_patterns_enabled:
-            return 0
-        return run_patterns(
-            modules,
-            state["mod"].name,
-            state["mod"].patterns,
-            widths=widths,
-        )
+        return CheckedCandidate(module_dict, modules, infer_widths(modules), digest)
 
-    def materialize(
-        self,
-        state: ModuleAgentState,
-        body: list,
-        *,
-        run_patterns_enabled: bool = True,
-    ) -> tuple[dict, int]:
+    def materialize(self, state: ModuleAgentState, body: list) -> CheckedCandidate:
+        # Use the same raw JSON identity as IRToolSession, before schema
+        # normalization removes optional null fields. Keep only the latest hit.
+        digest = candidate_hash(body)
+        previous = state.get("checked_candidate")
+        if previous is not None and previous.digest == digest:
+            return previous
+        body = validate_ir_body(body)
         missing = [
             inst
             for inst in state["deferred"]
@@ -348,11 +352,9 @@ class ModuleCompiler:
             "ports": state["ports"],
             "body": full_body,
         }
-        return module_dict, self.validate_candidate(
-            state,
-            module_dict,
-            run_patterns_enabled=run_patterns_enabled,
-        )
+        checked = self._check_module(state, module_dict, digest)
+        state["checked_candidate"] = checked
+        return checked
 
     def initialize(self, state: ModuleAgentState) -> dict:
         mod = state["mod"]
@@ -372,8 +374,8 @@ class ModuleCompiler:
             "deferred": deferred,
             "ports": build_ports_dict(mod),
             "candidate": None,
+            "checked_candidate": None,
             "diagnostic": None,
-            "tool_pattern_hashes": (),
             "pattern_results": {},
             "force_direct_generation": False,
         }
@@ -430,12 +432,13 @@ class ModuleCompiler:
 
         def validate(module_dict: dict) -> None:
             nonlocal patterns_checked
-            patterns_checked = self.validate_candidate(state, module_dict)
+            patterns_checked = self._check_module(state, module_dict).simulate(state["mod"])
 
         cached = self.cache.load(key, validate)
         if cached is not None:
             report.status = "success"
             report.cache_hit = True
+            report.validation_stage = "published"
             report.module_dict = cached
             report.patterns_checked = patterns_checked
             report.duration_seconds = time.monotonic() - state["started"]
@@ -452,14 +455,14 @@ class ModuleCompiler:
                 message=f"cache hit in {report.duration_seconds:.2f}s",
                 metadata={"cache_hit": True},
             )
-            return {"cache_key": key, "report": report, "route": "done"}
+            return {"report": report, "route": "done"}
         self.events.emit(
             "cache_miss",
             module_name=module_name,
             stage="cache_lookup",
             message="generation required",
         )
-        return {"cache_key": key, "report": report, "route": "build"}
+        return {"report": report, "route": "build"}
 
     def build_context(self, state: ModuleAgentState) -> dict:
         report = state["report"]
@@ -470,6 +473,7 @@ class ModuleCompiler:
             candidate=state.get("candidate"),
             diagnostic=state.get("diagnostic"),
             ppa_feedback=state.get("ppa_feedback"),
+            use_tools=self.config.tool_mode != "off" and not state.get("force_direct_generation"),
         )
         estimated_input = min(context.input_tokens_estimate, self.config.input_budget_tokens)
         report.input_tokens_estimate += estimated_input
@@ -519,29 +523,11 @@ class ModuleCompiler:
                 "static_repairs": report.static_repairs,
             },
         )
-        tool_calls = 0
-        tool_failures = 0
-        tool_counts: dict[str, int] = {}
-        tool_pattern_hashes: tuple[str, ...] = ()
-        pattern_results: dict[str, tuple[bool, int, str]] = dict(
-            state.get("pattern_results", {})
-        )
-
-        def merge_tool_stats() -> None:
-            report.tool_calls += tool_calls
-            report.tool_failures += tool_failures
-            for name, count in tool_counts.items():
-                report.tool_counts[name] = report.tool_counts.get(name, 0) + count
-            report.simulation_attempts += len(tool_pattern_hashes)
-
         try:
             def validate_tool_candidate(body: list[dict], run_patterns_now: bool):
-                validated = validate_ir_body(body)
-                return self.materialize(
-                    state,
-                    validated,
-                    run_patterns_enabled=run_patterns_now,
-                )
+                checked = self.materialize(state, body)
+                count = checked.simulate(state["mod"]) if run_patterns_now else 0
+                return checked.module_dict, count
 
             def emit_tool_event(
                 kind: str,
@@ -578,7 +564,7 @@ class ModuleCompiler:
                 remaining_pattern_attempts=max(
                     0, self.max_simulation_attempts - report.simulation_attempts
                 ),
-                pattern_results=pattern_results,
+                pattern_results=state.get("pattern_results"),
                 limits=ToolSessionLimits(
                     timeout_seconds=self.config.tool_timeout_seconds,
                     max_output_chars=self.config.max_tool_output_chars,
@@ -593,6 +579,7 @@ class ModuleCompiler:
                     ),
                 ),
                 event_callback=emit_tool_event,
+                executables=self.cache.executables,
             ) as tool_session:
                 try:
                     response = invoke_generation_backend(
@@ -606,15 +593,14 @@ class ModuleCompiler:
                         ),
                     )
                 finally:
-                    tool_calls = tool_session.stats.calls
-                    tool_failures = tool_session.stats.failures
-                    tool_counts = dict(tool_session.stats.counts)
-                    tool_pattern_hashes = tuple(
-                        tool_session.stats.pattern_attempt_hashes
-                    )
-                    pattern_results = tool_session.pattern_results
+                    stats = tool_session.stats
+                    report.tool_calls += stats.calls
+                    report.tool_failures += stats.failures
+                    for name, count in stats.counts.items():
+                        report.tool_counts[name] = report.tool_counts.get(name, 0) + count
+                    report.simulation_attempts += len(stats.pattern_attempt_hashes)
+                pattern_results = tool_session.pattern_results
         except Exception as exc:
-            merge_tool_stats()
             return self.failure(state, exc)
         report.transport_retries += response.transport_retries
         report.compression_calls += response.compression_calls
@@ -626,7 +612,6 @@ class ModuleCompiler:
         report.output_tokens_estimate += (
             response.output_tokens_estimate or estimate_tokens(response.text)
         )
-        merge_tool_stats()
         if response.tool_fallback_reason:
             report.tool_fallback_reason = response.tool_fallback_reason
         try:
@@ -644,7 +629,6 @@ class ModuleCompiler:
         )
         return {
             "response_text": response.text,
-            "tool_pattern_hashes": tool_pattern_hashes,
             "pattern_results": pattern_results,
             "force_direct_generation": False,
             "report": report,
@@ -655,19 +639,16 @@ class ModuleCompiler:
         report = state["report"]
         candidate: list | None = None
         candidate_was_pattern_checked = False
-        pattern_results = dict(state.get("pattern_results", {}))
+        pattern_results = state["pattern_results"]
         try:
             candidate = extract_json_array(state["response_text"])
-            candidate = validate_ir_body(candidate)
-            digest = candidate_hash(candidate)
-            cached_pattern_result = pattern_results.get(digest)
+            checked = self.materialize(state, candidate)
+            module_dict = checked.module_dict
+            cached_pattern_result = pattern_results.get(checked.digest)
             candidate_was_pattern_checked = cached_pattern_result is not None
             if cached_pattern_result is None:
-                module_dict, patterns_checked = self.materialize(state, candidate)
+                patterns_checked = checked.simulate(state["mod"])
             elif cached_pattern_result[0]:
-                module_dict, _ = self.materialize(
-                    state, candidate, run_patterns_enabled=False
-                )
                 patterns_checked = cached_pattern_result[1]
             else:
                 raise PatternMismatch(cached_pattern_result[2])

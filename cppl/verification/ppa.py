@@ -22,7 +22,6 @@ from ..agents.models import (
     PPAReport,
 )
 from ..agents.worker import ModuleAgentState, ModuleCompiler, extract_json_array
-from ..harness.schema import validate_ir_body
 from ..ir.errors import CircuitPPLError
 from ..ir.models import Module
 from ..ir.parser import parse_design
@@ -105,8 +104,8 @@ def optimize_design(
 
             metrics = None
             try:
-                body = validate_ir_body(extract_json_array(generated["response_text"]))
-                candidate, _ = compiler.materialize(state, body, run_patterns_enabled=False)
+                body = extract_json_array(generated["response_text"])
+                candidate = compiler.materialize(state, body).module_dict
                 if instance_contract(candidate["body"]) != contract:
                     raise ValueError("candidate changes the instance contract")
                 if candidate == modules[name]:

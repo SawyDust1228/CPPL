@@ -233,40 +233,14 @@ class CompilationCoordinator:
                 )
 
             def compile_one(module_input: ModuleAgentState) -> ModuleAgentState:
-                name = module_input["mod"].name
-                semantic_key = cache.key_for(
-                    module_input["mod"],
-                    module_input.get("cache_dependency_modules"),
-                )
-                saved = checkpoints.load(run_key, name, semantic_key) if resume else None
-                if saved and saved.get("status") == "success":
-                    cached_module = cache.load(
-                        semantic_key,
-                        lambda value: module_compiler.validate_candidate(
-                            module_input, value
-                        ),
-                    )
-                    if cached_module is not None:
-                        return {
-                            "report": ModuleCompileReport(
-                                module_name=name,
-                                status="success",
-                                cache_hit=True,
-                                resumed=True,
-                                cache_key=semantic_key,
-                                module_dict=cached_module,
-                                patterns_checked=int(saved.get("patterns_checked", 0)),
-                                hierarchy_depth=module_input.get("hierarchy_depth", 0),
-                                direct_dependencies=list(
-                                    module_input.get("direct_dependencies", ())
-                                ),
-                                dependency_hashes=dict(
-                                    module_input.get("dependency_hashes", {})
-                                ),
-                                validation_stage="published",
-                            )
-                        }
-                return module_compiler.invoke(module_input)
+                result = module_compiler.invoke(module_input)
+                report = result["report"]
+                # A checkpoint only marks a validated cache hit as resumed.
+                # Always use the same artifact and pattern checks as a normal hit.
+                if resume and report.cache_hit and report.cache_key:
+                    saved = checkpoints.load(run_key, report.module_name, report.cache_key)
+                    report.resumed = bool(saved and saved.get("status") == "success")
+                return result
 
             with ThreadPoolExecutor(max_workers=self.config.max_parallelism) as pool:
                 while pending or running:

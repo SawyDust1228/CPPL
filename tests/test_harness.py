@@ -5,7 +5,9 @@ import json
 from concurrent.futures import ThreadPoolExecutor
 
 from cppl import Case, Design, In, Out, module
+from cppl.agents import worker
 from cppl.agents.backend import BackendResponse
+from cppl.agents.context import COMPACT_SYSTEM_PROMPT
 from cppl.agents.models import AgentConfig
 from cppl.agents.models import CompilationReport
 from cppl.agents.runtime import CompilationCoordinator
@@ -263,7 +265,16 @@ def test_tool_backend_reports_calls_and_emits_safe_events(tmp_path):
     assert all("body" not in event.message for event in tool_events)
 
 
-def test_tool_pattern_check_is_not_counted_twice_at_publication(tmp_path):
+def test_tool_pattern_check_is_not_counted_twice_at_publication(tmp_path, monkeypatch):
+    checks = []
+    infer = worker.infer_widths
+
+    def count_static_checks(modules):
+        checks.append(modules[-1].name)
+        return infer(modules)
+
+    monkeypatch.setattr(worker, "infer_widths", count_static_checks)
+
     @module(patterns=[Case({"a": 7}, {"out": 7})])
     def M(a: In[8]) -> Out[8]:
         """out equals a."""
@@ -278,6 +289,7 @@ def test_tool_pattern_check_is_not_counted_twice_at_publication(tmp_path):
         ):
             body = [{"op": "output", "args": {"out": "a"}}]
             assert tool_session.execute("replace_ir", {"body": body})["ok"]
+            assert tool_session.execute("validate_ir", {})["ok"]
             assert tool_session.execute("run_patterns", {})["ok"]
             assert tool_session.execute("submit_ir", {})["ok"]
             return BackendResponse(json.dumps(body), 0, used_tools=True)
@@ -298,10 +310,12 @@ def test_tool_pattern_check_is_not_counted_twice_at_publication(tmp_path):
 
     module_report = report.module_reports["M"]
     assert report.success
+    assert checks == ["M"]
     assert module_report.simulation_attempts == 1
     assert module_report.patterns_checked == 1
     assert module_report.tool_counts == {
         "replace_ir": 1,
+        "validate_ir": 1,
         "run_patterns": 1,
         "submit_ir": 1,
     }
@@ -358,6 +372,60 @@ def test_failed_tool_pattern_result_is_reused_across_repairs(tmp_path):
     assert report.success
     assert module_report.simulation_attempts == 2
     assert RepairingPatternToolBackend.calls == 2
+
+
+def test_new_candidate_invalidates_tool_validation(tmp_path):
+    @module
+    def M(a: In[8]) -> Out[8]:
+        """out equals a."""
+
+    class EditingBackend:
+        def generate_with_tools(self, system_prompt, user_prompt, session, **kwargs):
+            body = [{"op": "output", "args": {"out": "a"}}]
+            assert session.execute("replace_ir", {"body": body})["ok"]
+            assert session.execute("validate_ir", {})["ok"]
+            body[0]["args"]["out"] = "missing"
+            assert session.execute("replace_ir", {"body": body})["ok"]
+            assert not session.execute("submit_ir", {})["ok"]
+            return BackendResponse('[{"op":"output","args":{"out":"a"}}]', 0)
+
+    report = CompilationCoordinator(
+        AgentConfig(cache_enabled=False, checkpoint_enabled=False, log_enabled=False),
+        backend_factory=lambda config: EditingBackend(),
+    ).compile([M])
+    assert report.success, report.failures
+    assert report.module_reports["M"].tool_failures == 1
+
+
+def test_executables_are_resolved_once_per_compilation_and_skipped_when_off(monkeypatch):
+    probes = []
+
+    def resolve():
+        probes.append(True)
+        return {}
+
+    monkeypatch.setattr("cppl.agents.cache.resolve_executables", resolve)
+    monkeypatch.setattr("cppl.tools.session.resolve_executables", resolve)
+
+    @module
+    def M(a: In[8]) -> Out[8]:
+        """out equals a."""
+
+    class RepairBackend:
+        def generate(self, system_prompt, user_prompt, **kwargs):
+            prompts.append(system_prompt)
+            return BackendResponse("invalid" if len(prompts) == 1 else '[{"op":"output","args":{"out":"a"}}]', 0)
+
+    for mode in ("auto", "off"):
+        prompts = []
+        report = CompilationCoordinator(
+            AgentConfig(tool_mode=mode, cache_enabled=False, checkpoint_enabled=False, log_enabled=False),
+            backend_factory=lambda config: RepairBackend(),
+        ).compile([M])
+        assert report.success, report.failures
+        assert report.module_reports["M"].attempts == 2
+        assert len(probes) == 1
+        assert prompts == [COMPACT_SYSTEM_PROMPT] * 2
 
 
 def test_repeated_tool_diagnostic_falls_back_to_direct_generation(tmp_path):

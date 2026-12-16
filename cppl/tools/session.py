@@ -27,9 +27,14 @@ def render_candidate(candidate: list) -> str:
     return json.dumps(candidate, ensure_ascii=False, sort_keys=True, indent=2) + "\n"
 
 
+def resolve_executables() -> dict[str, str]:
+    """Resolve optional executors once for a compilation and its cache identity."""
+    return {name: path for name in ("jq", "rg") if (path := shutil.which(name))}
+
+
 def detect_unix_capabilities() -> tuple[str, ...]:
     """Return optional Unix executors available to the isolated tool layer."""
-    return tuple(name for name in ("jq", "rg") if shutil.which(name))
+    return tuple(resolve_executables())
 
 
 class ToolSessionError(RuntimeError):
@@ -196,6 +201,7 @@ class IRToolSession:
         pattern_results: Mapping[str, tuple[bool, int, str]] | None = None,
         limits: ToolSessionLimits,
         event_callback: EventCallback | None = None,
+        executables: Mapping[str, str] | None = None,
     ) -> None:
         self.limits = limits
         self._validate_candidate = validate_candidate
@@ -211,7 +217,7 @@ class IRToolSession:
         self.task_context = task_context
         self.baseline = copy.deepcopy(initial_candidate or [])
         self.commit_candidate(self.baseline)
-        self.executables = {name: shutil.which(name) for name in ("jq", "rg")}
+        self.executables = resolve_executables() if executables is None else dict(executables)
 
     def close(self) -> None:
         """End the session. The candidate lives in memory."""
@@ -521,14 +527,18 @@ class IRToolSession:
         return self._run_patterns_cached()
 
     def tool_submit_ir(self) -> dict:
-        self._validate_candidate(self._typed_candidate(), False)
-        pattern_result = (
-            self._run_patterns_cached()
-            if self.has_patterns
-            else {"patterns_checked": 0}
-        )
+        if self.has_patterns:
+            # Running patterns already performs all static checks. Recheck
+            # externally supplied results before trusting them for submission.
+            result = self._run_patterns_cached()
+            if result["cached"] and candidate_hash(self.candidate) not in self.stats.pattern_attempt_hashes:
+                self._validate_candidate(self._typed_candidate(), False)
+            checked = result["patterns_checked"]
+        else:
+            self._validate_candidate(self._typed_candidate(), False)
+            checked = 0
         self.submitted = True
-        self.submitted_patterns_checked = int(pattern_result.get("patterns_checked", 0))
+        self.submitted_patterns_checked = checked
         return {
             "submitted": True,
             "patterns_checked": self.submitted_patterns_checked,
@@ -538,7 +548,7 @@ class IRToolSession:
     def _run_patterns_cached(self) -> dict:
         if not self.has_patterns:
             return {"valid": True, "patterns_checked": 0, "cached": True}
-        digest = candidate_hash(self._typed_candidate())
+        digest = candidate_hash(self.candidate)
         cached = self._pattern_cache.get(digest)
         if cached is not None:
             ok, checked, message = cached
@@ -556,8 +566,6 @@ class IRToolSession:
         except PatternMismatch as exc:
             self.stats.pattern_attempt_hashes.add(digest)
             self._pattern_cache[digest] = (False, 0, str(exc)[:4000])
-            raise
-        except Exception as exc:
             raise
         self.stats.pattern_attempt_hashes.add(digest)
         self._pattern_cache[digest] = (True, checked, "")
@@ -580,9 +588,7 @@ class IRToolSession:
     def _candidate_summary(self) -> dict[str, Any]:
         return {
             "operation_count": len(self.candidate),
-            "candidate_hash": candidate_hash(self._typed_candidate())[:16]
-            if all(isinstance(item, dict) for item in self.candidate)
-            else hashlib.sha256(_json_bytes(self.candidate)).hexdigest()[:16],
+            "candidate_hash": candidate_hash(self.candidate)[:16],
         }
 
     def run_command(

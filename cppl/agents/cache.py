@@ -11,7 +11,7 @@ from typing import Any, Callable, Optional
 
 from .context import IR_VERSION, PROMPT_VERSION
 from .models import CompiledModuleArtifact, ResolvedAgentConfig
-from ..tools import TOOL_PROTOCOL_VERSION, detect_unix_capabilities
+from ..tools import TOOL_PROTOCOL_VERSION, resolve_executables
 from ..frontend.module import ModuleDef
 from ..frontend.patterns import pattern_as_dict
 from ..ir.errors import CircuitPPLError
@@ -23,11 +23,10 @@ class ModuleCache:
         self.cache_dir = config.cache_dir
         self._config_identity = config.cache_identity()
         self._model_identity = model_identity
+        self.executables = resolve_executables() if config.tool_mode != "off" else {}
         self._tool_identity = {
             "protocol": TOOL_PROTOCOL_VERSION,
-            "unix_capabilities": (
-                detect_unix_capabilities() if config.tool_mode != "off" else ()
-            ),
+            "unix_capabilities": tuple(self.executables),
         }
 
     @staticmethod

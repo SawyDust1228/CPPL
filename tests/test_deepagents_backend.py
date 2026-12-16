@@ -16,7 +16,9 @@ from langchain_core.messages import AIMessage, ToolMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
 
 from cppl import In, Out, module
+from cppl.agents import backend as backend_module
 from cppl.agents.backend import DeepAgentsBackend, LLMBackendError
+from cppl.agents.context import COMPACT_SYSTEM_PROMPT, GENERATION_SYSTEM_PROMPT
 from cppl.agents.models import AgentConfig, ContextBudgetError
 from cppl.tools import IRToolSession, ToolSessionError, ToolSessionLimits
 from cppl.agents.worker import invoke_generation_backend
@@ -54,6 +56,37 @@ def test_deepagents_runs_prompt_model_parser_pipeline(tmp_path, monkeypatch):
     assert response.text.startswith("[")
     assert response.transport_retries == 0
     assert calls == [[]]
+
+
+@pytest.fixture
+def agent_builds(monkeypatch):
+    builds = []
+    create = backend_module.create_deep_agent
+
+    def record_build(**kwargs):
+        builds.append(kwargs["system_prompt"])
+        return create(**kwargs)
+
+    monkeypatch.setattr(backend_module, "create_deep_agent", record_build)
+    return builds
+
+
+def test_graph_reuse_keeps_model_settings_and_messages_local(tmp_path, agent_builds):
+    calls = []
+
+    class RecordingModel(FakeListChatModel):
+        def _call(self, messages, **kwargs):
+            calls.append(([message.text for message in messages], kwargs["max_tokens"]))
+            return super()._call(messages, **kwargs)
+
+    backend = DeepAgentsBackend(config(tmp_path), chat_model=RecordingModel(responses=["ok"]))
+    for system, user, limit in [("A", "first", 90), ("A", "next", 100), ("B", "last", 120)]:
+        result = backend.generate(system, user, output_tokens=limit)
+        assert result.model_turns == 1
+        assert result.extra_input_tokens_estimate == 0
+        assert result.transport_retries == 0
+    assert agent_builds == ["A", "B"]
+    assert calls == [(["A", "first"], 90), (["A", "next"], 100), (["B", "last"], 120)]
 
 
 def test_model_retry_middleware_reports_retry_count(tmp_path):
@@ -224,9 +257,16 @@ def test_deepagents_runs_native_tool_loop(tmp_path):
 
 
 def test_tool_calling_auto_mode_falls_back_to_existing_generation(tmp_path):
+    bindings = []
+
     class NoToolModel(FakeListChatModel):
         def bind_tools(self, tools, **kwargs):
+            bindings.append(tools)
             raise NotImplementedError("tools unsupported")
+
+        def _call(self, messages, **kwargs):
+            assert messages[0].text == COMPACT_SYSTEM_PROMPT
+            return super()._call(messages, **kwargs)
 
     backend = DeepAgentsBackend(
         config(tmp_path),
@@ -241,17 +281,23 @@ def test_tool_calling_auto_mode_falls_back_to_existing_generation(tmp_path):
         limits=ToolSessionLimits(),
     )
     try:
-        response = backend.generate_with_tools("system", "user", session)
+        response = backend.generate_with_tools(GENERATION_SYSTEM_PROMPT, "user", session)
+        again = backend.generate_with_tools(GENERATION_SYSTEM_PROMPT, "another request", session)
     finally:
         session.close()
 
     assert response.text.startswith("[")
-    assert response.tool_fallback_reason
+    assert response.tool_fallback_reason == again.tool_fallback_reason != ""
+    assert response.extra_input_tokens_estimate == again.extra_input_tokens_estimate == 0
+    assert len(bindings) == 1
 
 
 def test_empty_tool_turn_falls_back_immediately_in_auto_mode(tmp_path):
+    bindings = []
+
     class EmptyThenDirectModel(FakeMessagesListChatModel):
         def bind_tools(self, tools, **kwargs):
+            bindings.append(tools)
             return self
 
     model = EmptyThenDirectModel(
@@ -271,10 +317,13 @@ def test_empty_tool_turn_falls_back_immediately_in_auto_mode(tmp_path):
     )
     try:
         response = backend.generate_with_tools("system", "user", session)
+        again = backend.generate_with_tools("system", "next", session)
     finally:
         session.close()
 
     assert response.text.startswith("[")
+    assert response.model_turns == again.model_turns == 2
+    assert len(bindings) == 2
     assert "no candidate" in response.tool_fallback_reason
 
 
@@ -606,7 +655,7 @@ def test_deepagents_summarizes_tool_history(tmp_path):
     assert "deepagents_history_summarized" in result.context_events
 
 
-def test_parallel_modules_keep_separate_tool_candidates(tmp_path):
+def test_parallel_modules_keep_separate_tool_candidates(tmp_path, agent_builds):
     start = Barrier(2)
 
     class ParallelModel(FakeMessagesListChatModel):
@@ -647,7 +696,8 @@ def test_parallel_modules_keep_separate_tool_candidates(tmp_path):
     assert {item["name"]: item["body"][-1]["args"]["out"] for item in report.modules} == {
         "First": "a", "Second": "b",
     }
-    assert all(item.tool_calls == 2 for item in report.module_reports.values())
+    assert agent_builds == [GENERATION_SYSTEM_PROMPT]
+    assert all(item.tool_calls == 2 and item.model_turns == 1 for item in report.module_reports.values())
 
 
 def test_installed_cli_compiles_python_dsl(tmp_path, monkeypatch):

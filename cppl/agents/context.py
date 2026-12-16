@@ -11,11 +11,11 @@ from ..frontend.module import InstanceCall, ModuleDef
 from ..frontend.patterns import pattern_as_dict
 
 
-PROMPT_VERSION = "cppl-agent-v6-deepagents"
+PROMPT_VERSION = "cppl-agent-v7-deepagents"
 IR_VERSION = "json-ir-v3"
 
 COMPACT_SYSTEM_PROMPT = r"""You compile one hardware module into a CPPL JSON-IR body.
-Return only one JSON array. The first character must be [ and the last must be ].
+For a text response, return only one JSON array starting with [ and ending with ].
 Inputs are existing SSA IDs. Every result ID is unique. SSA IDs must begin with a
 letter or underscore and contain only letters, digits, underscores, or $. Use
 descriptive IDs such as byte_select, write_enable, or next_pc. Numeric IDs such
@@ -43,22 +43,25 @@ corresponding stored bits from data and 0 bits preserve old stored bits. Omit ma
 for a full-width write. Binary operands must have equal widths; comparisons and
 reductions return 1 bit; mux select is 1 bit; concat is MSB to LSB. Decimal JSON
 numbers may be used in operand positions and will be converted to typed constants.
+Use an extract op for bit selection. Bracket notation like x[1] is not an SSA ID.
 Preserve every required instance exactly. Do not emit comments, markdown, prose,
 or a module wrapper."""
 
 TOOL_SYSTEM_SUFFIX = r"""
 
-When JSON-IR tools are available, use them to build or repair the candidate, inspect
-focused values, validate the result, and call submit_ir only after it is ready. Tool
-errors are actionable validation feedback. The candidate persists across tool rounds
-and repair sessions. Inspect producers and users with inspect_ir_value, edit operations
-with edit_ir_op, and redirect references with redirect_ir_uses. Use patch_ir for edits
-those tools cannot express. Bracket notation such as x[1] is never an SSA reference; create an extract
-operation first. Never emit shell commands or attempt to access paths; only use the
-named tools. You may still return one complete JSON array directly when tools are
-unavailable."""
+Use the available IR tools to edit the candidate. Changes persist across tool
+rounds and repairs. Call submit_ir when ready. It validates the body and runs
+patterns. Fix reported errors before submitting again. A successful submission
+finishes the task. Use read_file only for virtual contracts, history, and tool
+results provided by the compiler. Never run shell commands."""
 
 GENERATION_SYSTEM_PROMPT = COMPACT_SYSTEM_PROMPT + TOOL_SYSTEM_SUFFIX
+
+
+def direct_system_prompt(prompt: str) -> str:
+    """Remove compiler tool instructions while preserving caller-defined prompts."""
+    return COMPACT_SYSTEM_PROMPT if prompt == GENERATION_SYSTEM_PROMPT else prompt
+
 
 @dataclass(frozen=True)
 class AgentContext:
@@ -71,7 +74,7 @@ def estimate_tokens(text: str) -> int:
     """Conservative tokenizer-free estimate suitable across providers."""
     if not text:
         return 0
-    ascii_chars = sum(1 for char in text if ord(char) < 128)
+    ascii_chars = len(text) if text.isascii() else len(text.encode("ascii", errors="ignore"))
     non_ascii_chars = len(text) - ascii_chars
     return max(1, (ascii_chars + 1) // 4 + non_ascii_chars)
 
@@ -153,12 +156,12 @@ def build_agent_context(
     candidate: list | None = None,
     diagnostic: DiagnosticPacket | None = None,
     ppa_feedback: dict | None = None,
+    use_tools: bool = True,
 ) -> AgentContext:
     payload = build_base_payload(mod, preplaced_instances, deferred_instances, mod.docstring)
     if ppa_feedback is not None:
         payload.update(task="optimize_module_body", candidate=candidate, synthesis=ppa_feedback)
         payload["rules"].extend([
-            "Edit the incumbent IR with the SSA tools, then call submit_ir.",
             "Preserve all behavior and instance targets, names, result IDs, and connections.",
             "Reduce cell count or combinational logic depth without increasing either metric.",
         ])
@@ -166,7 +169,7 @@ def build_agent_context(
         payload["task"] = "repair_module_body"
         payload["candidate"] = candidate
         payload["diagnostic"] = diagnostic.as_dict() if diagnostic else {}
-        payload["rules"].append("Replace the candidate with a complete corrected body.")
+        payload["rules"].append("Correct the candidate to resolve the diagnostic.")
         payload["rules"].append(
             "Before returning, compare the final output args keys against the output "
             "names already listed in ports and correct any mismatch."
@@ -179,10 +182,11 @@ def build_agent_context(
             )
 
     user_prompt = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
-    estimate = estimate_tokens(GENERATION_SYSTEM_PROMPT) + estimate_tokens(user_prompt)
+    system_prompt = GENERATION_SYSTEM_PROMPT if use_tools else COMPACT_SYSTEM_PROMPT
+    estimate = estimate_tokens(system_prompt) + estimate_tokens(user_prompt)
 
     return AgentContext(
-        system_prompt=GENERATION_SYSTEM_PROMPT,
+        system_prompt=system_prompt,
         user_prompt=user_prompt,
         input_tokens_estimate=estimate,
     )

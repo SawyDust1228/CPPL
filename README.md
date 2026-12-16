@@ -88,11 +88,16 @@ examples; they are executable tests rather than a formal proof for every input.
 ### Agent Runtime
 
 CPPL uses Deep Agents for model calls, context management and IR tool execution.
-Each module runs with an isolated virtual filesystem for its contract, conversation
-history and large tool results. The compiler schedules dependency-ready modules
-concurrently, validates and simulates candidate IR, and saves validated artifacts
-in `.cppl/cache`. The design-level SQLite checkpoints track resumable module
-compilation.
+Within a compilation, modules and repairs reuse a compiled agent graph for
+each tool set and system prompt. LangChain passes each invocation its own IR
+session, budgets and counters through runtime context. Conversations, virtual
+files and large tool results stay local to that invocation. Independent modules
+can run concurrently. Edits within one module run in order.
+
+CPPL reuses the latest static checks for an unchanged candidate within a module.
+It validates the complete design separately, including all executable patterns.
+Validated artifacts live in `.cppl/cache`. SQLite checkpoints identify which
+revalidated cache hits belong to a resumed run.
 
 Optional runtime controls and reports are
 available through `AgentConfig`:
@@ -136,11 +141,13 @@ API keys or complete prompts/responses.
 Tool-capable models can incrementally construct and repair JSON-IR through an
 isolated module-local session. The always-available tools cover replacement,
 JSON Patch edits, JSON Pointer queries, validation, pattern simulation, and
-submission. If `jq`, `rg`, or `diff` are installed they are used as bounded
-Unix enhancements; they are optional and are never invoked through a shell.
+submission. CPPL looks up optional `jq` and `rg` executables once per compilation
+when tools are enabled. It runs them directly with a timeout. Diffing uses Python.
 Tools operate only on temporary candidate snapshots and cannot modify project
 files. In the default `auto` mode, models or custom backends without native tool
-calling transparently use the existing structured/direct JSON generation path.
+calling use direct JSON generation. After a model rejects tool calling, later
+requests in the same compilation skip tool binding. An empty reply triggers a
+fallback only for that request.
 
 The corresponding environment controls are `CPPL_AGENT_TOOL_MODE`,
 `CPPL_AGENT_MAX_TOOL_ROUNDS`, `CPPL_AGENT_TOOL_TIMEOUT`, and

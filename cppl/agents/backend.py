@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 import hashlib
 import json
 import os
 import re
+from threading import Lock
 import time
 from typing import Protocol, runtime_checkable
 from urllib.parse import urlsplit
@@ -24,12 +25,13 @@ from langchain.agents.middleware import (
 )
 from langchain.agents.middleware.model_call_limit import ModelCallLimitExceededError
 from langchain.chat_models import init_chat_model
+from langchain.tools import ToolRuntime
 from langchain_core.callbacks import BaseCallbackHandler
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, ToolMessage
 from langchain_core.tools import StructuredTool
 
-from .context import estimate_tokens
+from .context import direct_system_prompt, estimate_tokens
 from .models import AgentRuntimeError, ContextBudgetError, ResolvedAgentConfig
 from ..tools import IRToolSession, ToolSessionError
 from ..env import read_project_environment, resolve_env_value
@@ -189,10 +191,38 @@ class CompilerSummarization(SummarizationMiddleware):
         return super().wrap_model_call(request.override(tools=tools), handler)
 
 
-def ir_tool(session: IRToolSession, definition: dict) -> StructuredTool:
+@dataclass
+class _RunContext:
+    """Invocation-local state. Shared graphs must never capture a module session."""
+
+    session: IRToolSession | None
+    output_tokens: int
+    summary: SummaryUsage = field(init=False)
+    attempts: int = 0
+    turns: int = 0
+    first_input: int = 0
+    input_tokens: int = 0
+    generated_tokens: int = 0
+    read_virtual_file: bool = False
+    last: AIMessage | None = None
+
+    def __post_init__(self):
+        self.summary = SummaryUsage(self.session)
+
+    def check_budget(self) -> None:
+        if self.session:
+            self.session.check_runtime_budget(
+                self.summary.generation_tokens + self.summary.input_tokens + self.summary.output_tokens
+            )
+
+
+def ir_tool(definition: dict) -> StructuredTool:
     name = definition["name"]
 
-    def execute(**arguments):
+    def execute(runtime: ToolRuntime[_RunContext], **arguments):
+        session = runtime.context.session
+        if session is None:
+            raise ToolSessionError("IR tools require a compilation session.")
         if session.submitted:
             return json.dumps({"ok": False, "message": "The candidate is already submitted."})
         return json.dumps(session.execute(name, arguments, limit_output=False), ensure_ascii=False)
@@ -227,6 +257,9 @@ class DeepAgentsBackend:
                     f"{safe_error(exc, self.model_secrets)}"
                 ) from None
         self.chat_model = chat_model
+        self._agents = {}
+        self._agent_lock = Lock()
+        self._tool_fallback_reason = ""
 
     @staticmethod
     def peek_model_identity() -> dict[str, str | None]:
@@ -261,35 +294,144 @@ class DeepAgentsBackend:
         *,
         output_tokens: int | None = None,
     ) -> BackendResponse:
-        if self.config.tool_mode == "off":
-            return self.generate_direct(system_prompt, user_prompt, session, output_tokens=output_tokens)
-        result, reason = None, ""
-        try:
-            result = self.run(
-                system_prompt, user_prompt, output_tokens, session=session, with_tools=True,
-            )
-        except UnsupportedToolCalling:
-            reason = "The configured model does not support tool calling."
-            if session.stats.calls or self.config.tool_mode == "required":
-                raise LLMBackendError(reason) from None
-        if result and result.text.strip():
-            return result
-        reason = reason or "The tool session produced no candidate."
-        if session.stats.calls or (result and result.used_tools) or self.config.tool_mode == "required":
-            raise ToolSessionError(reason)
-        fallback = self.generate_direct(system_prompt, user_prompt, session, output_tokens=output_tokens)
+        reason = self._tool_fallback_reason
+        result = None
+        if self.config.tool_mode != "off" and not reason:
+            try:
+                result = self.run(
+                    system_prompt, user_prompt, output_tokens, session=session, with_tools=True,
+                )
+            except UnsupportedToolCalling:
+                reason = "The configured model does not support tool calling."
+                if session.stats.calls or self.config.tool_mode == "required":
+                    raise LLMBackendError(reason) from None
+                # Remember binding failures for this model. Empty replies only
+                # warrant falling back for the current request.
+                self._tool_fallback_reason = reason
+            else:
+                if result.text.strip():
+                    return result
+                reason = "The tool session produced no candidate."
+                if session.stats.calls or result.used_tools or self.config.tool_mode == "required":
+                    raise ToolSessionError(reason)
+
+        fallback = self.generate_direct(
+            direct_system_prompt(system_prompt), user_prompt, session, output_tokens=output_tokens,
+        )
+        if result is None:
+            # A rejected tool binding produced no model response or token usage.
+            return replace(fallback, tool_fallback_reason=reason)
         return replace(
             fallback,
             tool_fallback_reason=reason,
-            model_turns=fallback.model_turns + (result.model_turns if result else 0),
-            transport_retries=fallback.transport_retries + (result.transport_retries if result else 0),
-            extra_input_tokens_estimate=fallback.extra_input_tokens_estimate + (
-                (result.input_tokens_estimate or 0) + result.extra_input_tokens_estimate
-                if result else estimate_tokens(system_prompt) + estimate_tokens(user_prompt)
+            model_turns=fallback.model_turns + result.model_turns,
+            transport_retries=fallback.transport_retries + result.transport_retries,
+            extra_input_tokens_estimate=(
+                fallback.extra_input_tokens_estimate
+                + (result.input_tokens_estimate or 0)
+                + result.extra_input_tokens_estimate
             ),
-            output_tokens_estimate=fallback.output_tokens_estimate + (result.output_tokens_estimate if result else 0),
-            compression_calls=fallback.compression_calls + (result.compression_calls if result else 0),
-            context_events=(*fallback.context_events, *(result.context_events if result else ())),
+            output_tokens_estimate=fallback.output_tokens_estimate + result.output_tokens_estimate,
+            compression_calls=fallback.compression_calls + result.compression_calls,
+            context_events=(*result.context_events, *fallback.context_events),
+        )
+
+    def _agent_for(self, system_prompt: str, definitions: list[dict], can_read_files: bool):
+        # Each backend has a fixed model/config. Keep one graph per tool set,
+        # replacing it if a caller supplies a different system prompt.
+        key = (can_read_files, tuple(item["name"] for item in definitions))
+        with self._agent_lock:
+            cached = self._agents.get(key)
+            if cached is None or cached[0] != system_prompt:
+                agent = self._build_agent(system_prompt, definitions, can_read_files)
+                self._agents[key] = (system_prompt, agent)
+                return agent
+            return cached[1]
+
+    def _build_agent(self, system_prompt: str, definitions: list[dict], can_read_files: bool):
+        limits = self.config
+        tools = [ir_tool(definition) for definition in definitions]
+        allowed = {tool.name for tool in tools}
+        if can_read_files:
+            allowed.add("read_file")
+        rounds = limits.max_tool_rounds if can_read_files else 1
+        backend = StateBackend()
+
+        @before_model(can_jump_to=["end"])
+        def stop_after_submit(state, runtime):
+            session = runtime.context.session
+            if tools and session and session.submitted:
+                return {"jump_to": "end"}
+            return None
+
+        @wrap_tool_call
+        def dispatch_ir_tools(request, handler):
+            name = request.tool_call["name"]
+            if name not in allowed:
+                return ToolMessage(
+                    content="Tool unavailable for this compilation.",
+                    tool_call_id=request.tool_call["id"], status="error",
+                )
+            if name == "read_file":
+                run = request.runtime.context
+                run.check_budget()
+                run.read_virtual_file = True
+            return handler(request)
+
+        @wrap_model_call
+        def request_model(request, handler):
+            run = request.runtime.context
+            run.check_budget()
+            session = run.session
+            timeout = limits.request_timeout
+            if session and session.limits.deadline_monotonic is not None:
+                timeout = min(timeout, max(0.001, session.limits.deadline_monotonic - time.monotonic()))
+            settings = {
+                **request.model_settings, **limits.generation_kwargs,
+                "max_tokens": run.output_tokens, "timeout": timeout,
+            }
+            run.attempts += 1
+            response = handler(request.override(model_settings=settings))
+            run.last = next((message for message in reversed(response.result) if isinstance(message, AIMessage)), None)
+            if not tools and (run.last is None or not (run.last.text.strip() or run.last.tool_calls)):
+                raise ValueError("The model returned an empty text response.")
+            run.turns += 1
+            usage = run.last.usage_metadata if run.last else None
+            consumed = usage["input_tokens"] if usage else (
+                estimate_tokens(system_prompt) + sum(map(message_tokens, request.messages))
+            )
+            if run.turns == 1:
+                run.first_input = consumed
+            run.input_tokens += consumed
+            run.generated_tokens += usage["output_tokens"] if usage else message_tokens(run.last) if run.last else 0
+            run.summary.generation_tokens = run.input_tokens - run.first_input + run.generated_tokens
+            return response
+
+        return create_deep_agent(
+            model=self.chat_model, tools=tools, system_prompt=system_prompt,
+            backend=backend, checkpointer=False, context_schema=_RunContext,
+            middleware=[
+                FilesystemMiddleware(
+                    backend=backend, tools=["read_file"],
+                    tool_token_limit_before_evict=max(1, limits.max_tool_output_chars // 4),
+                ),
+                CompilerSummarization(
+                    self.chat_model, backend=backend, allowed_tools=allowed,
+                    trigger=("tokens", limits.input_budget_tokens) if can_read_files else None,
+                    keep=("messages", 4),
+                    trim_tokens_to_summarize=limits.input_budget_tokens,
+                ),
+                stop_after_submit,
+                ModelCallLimitMiddleware(run_limit=rounds, exit_behavior="error"),
+                ModelRetryMiddleware(
+                    max_retries=limits.transport_retries, on_failure="error",
+                    retry_on=lambda exc: not isinstance(exc, ToolSessionError)
+                    and not unsupported_tools(exc)
+                    and getattr(exc, "status_code", None) not in {400, 401, 403, 404, 422},
+                ),
+                request_model,
+                dispatch_ir_tools,
+            ],
         )
 
     def run(
@@ -303,8 +445,6 @@ class DeepAgentsBackend:
         allow_contract_reads: bool = False,
     ) -> BackendResponse:
         limits = self.config
-        tools = [ir_tool(session, definition) for definition in session.tool_definitions] if with_tools and session else []
-        allowed = {tool.name for tool in tools}
         files = {}
         context_events = []
         if estimate_tokens(system_prompt) + estimate_tokens(user_prompt) > limits.input_budget_tokens:
@@ -327,111 +467,29 @@ class DeepAgentsBackend:
             )
             context_events.append("contract_stored_in_deepagents")
         can_read_files = with_tools or bool(files)
-        if can_read_files:
-            allowed.add("read_file")
         rounds = limits.max_tool_rounds if can_read_files else 1
-        backend = StateBackend()
-        summary = SummaryUsage(session)
-        attempts = turns = input_tokens = first_input = generated_tokens = 0
-        read_virtual_file = False
-        last: AIMessage | None = None
-
-        @before_model(can_jump_to=["end"])
-        def stop_after_submit(state, runtime):
-            if session and session.submitted and with_tools:
-                return {"jump_to": "end"}
-            return None
-
-        @wrap_tool_call
-        def dispatch_ir_tools(request, handler):
-            nonlocal read_virtual_file
-            name = request.tool_call["name"]
-            if name not in allowed:
-                return ToolMessage(
-                    content="Tool unavailable for this compilation.",
-                    tool_call_id=request.tool_call["id"], status="error",
-                )
-            if name == "read_file":
-                if session is not None:
-                    session.check_runtime_budget(
-                        summary.generation_tokens + summary.input_tokens + summary.output_tokens
-                    )
-                read_virtual_file = True
-            return handler(request)
-
-        @wrap_model_call
-        def request_model(request, handler):
-            nonlocal attempts, turns, input_tokens, first_input, generated_tokens, last
-            if session:
-                session.check_runtime_budget(
-                    input_tokens - first_input + generated_tokens + summary.input_tokens + summary.output_tokens
-                )
-            timeout = limits.request_timeout
-            if session and session.limits.deadline_monotonic is not None:
-                timeout = min(timeout, max(0.001, session.limits.deadline_monotonic - time.monotonic()))
-            settings = {
-                **request.model_settings, **limits.generation_kwargs,
-                "max_tokens": output_tokens or limits.output_tokens, "timeout": timeout,
-            }
-            attempts += 1
-            response = handler(request.override(model_settings=settings))
-            last = next((message for message in reversed(response.result) if isinstance(message, AIMessage)), None)
-            if not with_tools and (last is None or not (last.text.strip() or last.tool_calls)):
-                raise ValueError("The model returned an empty text response.")
-            turns += 1
-            usage = last.usage_metadata if last else None
-            consumed = usage["input_tokens"] if usage else (
-                estimate_tokens(system_prompt) + sum(map(message_tokens, request.messages))
-            )
-            if turns == 1:
-                first_input = consumed
-            input_tokens += consumed
-            generated_tokens += usage["output_tokens"] if usage else message_tokens(last) if last else 0
-            summary.generation_tokens = input_tokens - first_input + generated_tokens
-            return response
-
+        definitions = session.tool_definitions if with_tools and session else []
+        run = _RunContext(session, output_tokens or limits.output_tokens)
+        summary = run.summary
         try:
-            agent = create_deep_agent(
-                model=self.chat_model, tools=tools, system_prompt=system_prompt,
-                backend=backend, checkpointer=False,
-                middleware=[
-                    FilesystemMiddleware(
-                        backend=backend, tools=["read_file"],
-                        tool_token_limit_before_evict=max(1, limits.max_tool_output_chars // 4),
-                    ),
-                    CompilerSummarization(
-                        self.chat_model, backend=backend, allowed_tools=allowed,
-                        trigger=("tokens", limits.input_budget_tokens) if can_read_files else None,
-                        keep=("messages", 4),
-                        trim_tokens_to_summarize=limits.input_budget_tokens,
-                    ),
-                    stop_after_submit,
-                    ModelCallLimitMiddleware(run_limit=rounds, exit_behavior="error"),
-                    ModelRetryMiddleware(
-                        max_retries=limits.transport_retries, on_failure="error",
-                        retry_on=lambda exc: not isinstance(exc, ToolSessionError)
-                        and not unsupported_tools(exc)
-                        and getattr(exc, "status_code", None) not in {400, 401, 403, 404, 422},
-                    ),
-                    request_model,
-                    dispatch_ir_tools,
-                ],
-            )
+            agent = self._agent_for(system_prompt, definitions, can_read_files)
             agent.invoke(
                 {"messages": [{"role": "user", "content": user_prompt}], "files": files},
+                context=run,
                 config={"max_concurrency": 1, "recursion_limit": 10 * rounds + 10, "callbacks": [summary]},
             )
         except (ModelCallLimitExceededError, ToolSessionError) as exc:
             if not with_tools or not session or not session.candidate:
                 raise ToolSessionError(safe_error(exc, self.model_secrets)) from None
-            last = None
+            run.last = None
         except Exception as exc:
-            if with_tools and not read_virtual_file and unsupported_tools(exc):
+            if with_tools and run.attempts and not run.turns and unsupported_tools(exc):
                 raise UnsupportedToolCalling from None
             raise LLMBackendError(
                 f"Model request failed ({type(exc).__name__}): {safe_error(exc, self.model_secrets)}"
             ) from None
 
+        last = run.last
         used_tools = bool(with_tools and session and session.stats.calls)
         text = last.text if last and not last.tool_calls else ""
         if not with_tools and not text.strip():
@@ -441,11 +499,11 @@ class DeepAgentsBackend:
         if summary.calls:
             context_events.append("deepagents_history_summarized")
         return BackendResponse(
-            text=text, transport_retries=attempts - turns, model_turns=turns + summary.calls,
-            extra_input_tokens_estimate=input_tokens - first_input + summary.input_tokens,
-            output_tokens_estimate=generated_tokens + summary.output_tokens,
-            used_tools=used_tools or read_virtual_file,
-            input_tokens_estimate=first_input if turns else None,
+            text=text, transport_retries=run.attempts - run.turns, model_turns=run.turns + summary.calls,
+            extra_input_tokens_estimate=run.input_tokens - run.first_input + summary.input_tokens,
+            output_tokens_estimate=run.generated_tokens + summary.output_tokens,
+            used_tools=used_tools or run.read_virtual_file,
+            input_tokens_estimate=run.first_input if run.turns else None,
             compression_calls=summary.calls, context_events=tuple(context_events),
         )
 

@@ -168,7 +168,7 @@ def test_pattern_attempts_are_cached_by_candidate_hash():
         assert second["ok"] and second["cached"]
         assert submit["ok"] and submit["submitted"]
         assert len(session.stats.pattern_attempt_hashes) == 1
-        assert sum(1 for _, patterns in calls if patterns) == 1
+        assert calls == [(session.candidate, True)]
     finally:
         session.close()
 
