@@ -221,3 +221,4 @@ pycde_example
 .env
 dumps
 logs
+.vscode/
