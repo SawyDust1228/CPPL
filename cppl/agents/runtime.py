@@ -13,6 +13,7 @@ from typing import Callable, Iterable, TypedDict
 from .backend import DeepAgentsBackend, LLMBackend
 from .cache import ModuleCache
 from .checkpoint import RunCheckpointStore
+from .context import build_design_context
 from .models import (
     AgentConfig,
     CompiledModuleArtifact,
@@ -215,6 +216,7 @@ class CompilationCoordinator:
                 return (
                     {
                         "mod": hierarchy.by_name[name],
+                        "design_context": build_design_context(name, hierarchy),
                         "dependency_modules": validation_modules,
                         "cache_dependency_modules": direct_identities,
                         "missing_pattern_dependencies": find_missing_pattern_dependencies(

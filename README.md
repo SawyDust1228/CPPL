@@ -86,6 +86,11 @@ depth after simulation. These metrics estimate area and timing. Power is unmeasu
 ## Features
 
 - **Hierarchy** — Call a module inside another module. `Design.add()` discovers dependencies.
+  During compilation, a module sees its parents' wiring and its siblings' ports
+  and requirements. For example, the CPU decoder can use the load encodings
+  defined in `mem`. Local requirements and tests take priority. If the input
+  budget is tight, CPPL omits whole related descriptions and records their
+  module names in the compile report's `compression_events`.
 - **Simulation** — Use `Case` for individual inputs and `Sequence` with `Step` for clocked behavior.
 - **Repair** — The compiler feeds validation errors and failed patterns back to the model.
 - **Parallel compilation** — Independent modules compile concurrently. CPPL caches validated IR in `.cppl/cache`.

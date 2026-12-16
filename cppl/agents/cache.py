@@ -9,7 +9,7 @@ import tempfile
 from pathlib import Path
 from typing import Any, Callable, Optional
 
-from .context import IR_VERSION, PROMPT_VERSION
+from .context import DesignContext, IR_VERSION, PROMPT_VERSION
 from .models import CompiledModuleArtifact, ResolvedAgentConfig
 from ..tools import TOOL_PROTOCOL_VERSION, resolve_executables
 from ..frontend.module import ModuleDef
@@ -22,6 +22,7 @@ class ModuleCache:
         self.enabled = config.cache_enabled
         self.cache_dir = config.cache_dir
         self._config_identity = config.cache_identity()
+        self._input_budget_tokens = config.input_budget_tokens
         self._model_identity = model_identity
         self.executables = resolve_executables() if config.tool_mode != "off" else {}
         self._tool_identity = {
@@ -68,6 +69,8 @@ class ModuleCache:
         self,
         mod: ModuleDef,
         dependency_modules: list[dict] | None = None,
+        *,
+        design_context: DesignContext = (),
     ) -> str:
         payload = {
             "ir_version": IR_VERSION,
@@ -78,6 +81,10 @@ class ModuleCache:
             "config": self._config_identity,
             "tools": self._tool_identity,
         }
+        if design_context:
+            # Repairs can fit different subsets of the same ordered sources.
+            payload["design_context"] = design_context
+            payload["input_budget_tokens"] = self._input_budget_tokens
         encoded = json.dumps(
             payload,
             ensure_ascii=False,

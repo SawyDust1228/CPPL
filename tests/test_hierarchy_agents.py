@@ -1,11 +1,14 @@
 import json
 import threading
 import time
+from dataclasses import replace
 
 from cppl import AgentConfig, Case, In, Out, module
 from cppl.agents.backend import BackendResponse
 from cppl.agents.cache import ModuleCache
+from cppl.agents.context import build_agent_context, build_design_context
 from cppl.agents.hierarchy import build_hierarchy_plan
+from cppl.agents.models import DiagnosticPacket
 from cppl.agents.runtime import CompilationCoordinator
 
 
@@ -102,6 +105,131 @@ def test_hierarchy_plan_uses_user_modules_as_dag_nodes():
     assert plan.dependencies["Right"] == frozenset({"Leaf"})
     assert plan.dependencies["Top"] == frozenset({"Left", "Right"})
     assert plan.depths == {"Leaf": 0, "Left": 1, "Right": 1, "Top": 2}
+    sources = build_design_context("Leaf", plan)
+    assert [item["module"] for _, item in sources] == ["Left", "Right"]
+    assert not build_design_context("Top", plan)
+
+
+def test_design_context_priority_deduplication_and_budget():
+    @module
+    def Producer(x: In[8]) -> Out[8]:
+        """Use the encoding in Table. Ignore AuxiliaryWords."""
+
+    @module
+    def Table(x: In[8]) -> Out[8]:
+        """Encoding table 01 \u2192 read, 10 \u2192 write."""
+
+    @module
+    def Receiver(x: In[8]) -> Out[8]:
+        """Read the producer output."""
+
+    @module
+    def Auxiliary(x: In[8]) -> Out[8]:
+        """Shares an input but has no direct data connection."""
+
+    @module
+    def Left(x: In[8]) -> Out[8]:
+        a = Producer(x)
+        Table(x)
+        Table(x)
+        Auxiliary(x)
+        return f"out equals {Receiver(a)}."
+
+    @module
+    def Right(x: In[8]) -> Out[8]:
+        Table(x)
+        return f"out equals {Producer(x)}."
+
+    modules = [Left, Right, Producer, Table, Receiver, Auxiliary]
+    sources = build_design_context("Producer", build_hierarchy_plan(modules))
+    assert sources == build_design_context("Producer", build_hierarchy_plan(modules[::-1]))
+    assert [item["module"] for _, item in sources] == [
+        "Table", "Left", "Right", "Receiver", "Auxiliary",
+    ]
+    assert len(sources[1][1]["instances"]) == 5
+
+    def prompt(entries, budget=None, **kwargs):
+        return build_agent_context(
+            Producer, [], [], design_context=entries, input_budget_tokens=budget, **kwargs
+        )
+
+    first = prompt(sources[:1])
+    packed = prompt(sources, first.input_tokens_estimate)
+    assert packed.user_prompt == first.user_prompt
+    assert packed.omitted_modules == ("Left", "Right", "Receiver", "Auxiliary")
+    table, = json.loads(packed.user_prompt)["design_context"]["siblings"]
+    assert table["requirements"] == Table.docstring
+    repair = dict(
+        candidate=[{"op": "output", "args": {}}],
+        diagnostic=DiagnosticPacket("bad", "Mismatch x \u2260 y. " * 20),
+    )
+    local = prompt((), **repair)
+    trimmed = prompt(sources, local.input_tokens_estimate, **repair)
+    assert trimmed.user_prompt == local.user_prompt
+    assert len(trimmed.omitted_modules) == 5
+
+
+def test_shared_context_survives_repairs_and_invalidates_cached_children(tmp_path):
+    @module
+    def Producer(x: In[8]) -> Out[8]:
+        """Pass through x using the Consumer encoding."""
+
+    @module
+    def Consumer(x: In[8]) -> Out[8]:
+        """Encoding version 1."""
+
+    @module
+    def Top(a: In[8], b: In[8]) -> Out[8]:
+        p = Producer(a)
+        Consumer(b)
+        return f"Forward {p}."
+
+    @module
+    def Separate(x: In[8]) -> Out[8]:
+        """Independent root."""
+
+    requests = []
+
+    class Backend:
+        def __init__(self, resolved):
+            pass
+
+        def generate(self, system_prompt, user_prompt, **kwargs):
+            request = json.loads(user_prompt)
+            if request["module"] == "Producer":
+                requests.append(request)
+                if len(requests) == 1:
+                    return BackendResponse("invalid", 0)
+            source = "producer_out" if request["module"] == "Top" else "x"
+            return BackendResponse(json.dumps([{"op": "output", "args": {"out": source}}]), 0)
+
+    settings = replace(config(tmp_path), cache_enabled=True, checkpoint_enabled=True)
+
+    def compile_graph(options=settings):
+        compiler = CompilationCoordinator(options, backend_factory=Backend, model_identity={"model": "fake"})
+        report = compiler.compile([Producer, Consumer, Top, Separate])
+        assert report.success, report.failures
+        return report.module_reports
+
+    first = compile_graph()
+    assert [r["task"] for r in requests] == ["generate_module_body", "repair_module_body"]
+    assert requests[0]["design_context"] == requests[1]["design_context"]
+    assert all(r.resumed for r in compile_graph().values())
+    Consumer.docstring = "Encoding version 2."
+    second = compile_graph()
+    assert not second["Producer"].cache_hit and second["Separate"].cache_hit
+    assert requests[-1]["design_context"]["siblings"][0]["requirements"] == Consumer.docstring
+    Top.instances[1].input_map["x"] = "a"
+    third = compile_graph()
+    assert not third["Producer"].cache_hit
+    fourth = compile_graph(replace(settings, context_window_tokens=8191))
+    keys = {reports["Producer"].cache_key for reports in (first, second, third, fourth)}
+    assert len(keys) == 4
+    Consumer.docstring = "large " * 5000
+    last = compile_graph()
+    assert last["Producer"].compression_events == ["design_context_omitted:Consumer"]
+    assert requests[-1]["design_context"]["parents"]
+    assert not requests[-1]["design_context"]["siblings"]
 
 
 def test_ready_siblings_compile_in_parallel_and_parent_waits(tmp_path):
@@ -131,7 +259,14 @@ def test_ready_siblings_compile_in_parallel_and_parent_waits(tmp_path):
             pass
 
         def generate(self, system_prompt, user_prompt, *, output_tokens=None):
-            module_name = json.loads(user_prompt)["module"]
+            request = json.loads(user_prompt)
+            module_name = request["module"]
+            if module_name in {"A", "B"}:
+                sibling, = request["design_context"]["siblings"]
+                assert sibling["module"] == ("B" if module_name == "A" else "A")
+                assert not request["instances"]
+            else:
+                assert "design_context" not in request
             with self.__class__.lock:
                 self.__class__.active += 1
                 self.__class__.max_active = max(

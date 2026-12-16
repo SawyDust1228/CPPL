@@ -75,6 +75,10 @@ def test_candidate_requires_parent_simulation_and_pareto_improvement(tmp_path, m
 
     def respond(request):
         name = request["module"]
+        if name == "Leaf":
+            assert [p["module"] for p in request["design_context"]["parents"]] == ["Left", "Right"]
+        else:
+            assert "design_context" not in request
         if request["task"] == "optimize_module_body":
             generation_order.append(name)
             assert "synthesis" in request and "candidate" in request

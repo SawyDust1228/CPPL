@@ -11,6 +11,7 @@ from .infer import ValueInfo, infer_widths
 from .patterns import run_patterns
 from .synthesis import SynthesisError, synthesize
 from .validator import validate_design
+from ..agents.context import build_design_context
 from ..agents.hierarchy import HierarchyPlan, collect_dependency_closure
 from ..agents.models import (
     GenerationBudgetError,
@@ -73,6 +74,7 @@ def optimize_design(
         result = report.modules[name] = ModulePPAReport(baseline, baseline, base_report.patterns_checked)
         state: ModuleAgentState = {
             "mod": hierarchy.by_name[name],
+            "design_context": build_design_context(name, hierarchy),
             "dependency_modules": [module for key, module in modules.items() if key in closures[name]],
         }
         state.update(compiler.initialize(state))
@@ -137,5 +139,10 @@ def optimize_design(
             result.final = metrics
             report.top_final.update(top_metrics)
             result.attempts.append(PPAAttempt(True, "improved synthesis metrics", metrics))
+
+        # The optimization worker has a separate, short-lived generation report.
+        base_report.compression_events = list(dict.fromkeys(
+            base_report.compression_events + generation.compression_events
+        ))
 
     return list(modules.values())

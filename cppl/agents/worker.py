@@ -12,6 +12,7 @@ from typing import Callable, Optional, TypedDict
 from .backend import BackendResponse, LLMBackend
 from .cache import ModuleCache
 from .context import (
+    DesignContext,
     build_agent_context,
     direct_system_prompt,
     estimate_tokens,
@@ -201,6 +202,7 @@ class CheckedCandidate:
 
 class ModuleAgentState(TypedDict, total=False):
     mod: ModuleDef
+    design_context: DesignContext
     dependency_modules: list[dict]
     cache_dependency_modules: list[dict]
     missing_pattern_dependencies: tuple[str, ...]
@@ -425,7 +427,8 @@ class ModuleCompiler:
             return {"report": report, "route": "done"}
 
         key = self.cache.key_for(
-            state["mod"], state.get("cache_dependency_modules")
+            state["mod"], state.get("cache_dependency_modules"),
+            design_context=state.get("design_context", ()),
         )
         report.cache_key = key
         patterns_checked = 0
@@ -474,7 +477,13 @@ class ModuleCompiler:
             diagnostic=state.get("diagnostic"),
             ppa_feedback=state.get("ppa_feedback"),
             use_tools=self.config.tool_mode != "off" and not state.get("force_direct_generation"),
+            design_context=state.get("design_context", ()),
+            input_budget_tokens=self.config.input_budget_tokens,
         )
+        if context.omitted_modules:
+            report.compression_events.append(
+                "design_context_omitted:" + ",".join(context.omitted_modules)
+            )
         estimated_input = min(context.input_tokens_estimate, self.config.input_budget_tokens)
         report.input_tokens_estimate += estimated_input
         report.validation_stage = "context_built"
