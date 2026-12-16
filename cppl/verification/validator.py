@@ -528,8 +528,8 @@ def module_output_input_dependencies(
             deps[op.id] = set()
 
         elif isinstance(op, RegOp):
-            # Sequential boundary: register output has no same-cycle deps.
-            deps[op.id] = set()
+            # Only asynchronous reset can change Q without a clock edge.
+            deps[op.id] = set(deps.get(op.reset, ())) if op.asyncReset else set()
 
         elif isinstance(op, MemOp):
             for idx, (addr, enable) in enumerate(op.reads):
@@ -582,8 +582,8 @@ def build_combinational_graph(
     """Build a combinational dependency graph (adjacency list: dep -> [dependents]).
 
     Edges represent combinational (same-cycle) dataflow: an edge from A to B
-    means "B combinationally depends on A".  Sequential elements (RegOp,
-    MemOp write ports) do NOT create edges because they break timing paths.
+    means "B combinationally depends on A". Register data and memory writes
+    break timing paths. Asynchronous reset has an immediate path to Q.
     """
     graph: Dict[str, List[str]] = {}
 
@@ -600,8 +600,9 @@ def build_combinational_graph(
             graph.setdefault(op.id, [])
 
         elif isinstance(op, RegOp):
-            # Sequential boundary — no combinational edges
             graph.setdefault(op.id, [])
+            if op.asyncReset:
+                graph.setdefault(op.reset, []).append(op.id)
 
         elif isinstance(op, MemOp):
             # Read ports: combinational from addr+enable to output

@@ -11,6 +11,7 @@ from pydantic import (
     RootModel,
     StringConstraints,
     ValidationError,
+    model_validator,
 )
 
 from ..ir.errors import DiagnosticIssue
@@ -82,8 +83,15 @@ class RegSchema(StrictModel):
     clock: Operand
     reset: Operand | None = None
     resetValue: int | str | None = None
+    asyncReset: bool = False
     enable: Operand | None = None
     width: int | None = Field(default=None, ge=0)
+
+    @model_validator(mode="after")
+    def check_async_reset(self) -> "RegSchema":
+        if self.asyncReset and (self.reset in (None, "") or self.resetValue is None):
+            raise ValueError("asyncReset requires reset and resetValue")
+        return self
 
 
 class ReadPortSchema(StrictModel):
@@ -177,7 +185,7 @@ def validate_ir_body(value: object) -> list[dict]:
                 )
             )
         raise IRSchemaError(issues) from exc
-    return body.model_dump(mode="json", exclude_none=True)
+    return body.model_dump(mode="json", exclude_none=True, exclude_unset=True)
 
 
 __all__ = ["IRSchemaError", "ModuleBodySchema", "validate_ir_body"]

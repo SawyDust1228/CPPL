@@ -11,8 +11,8 @@ from ..frontend.module import InstanceCall, ModuleDef
 from ..frontend.patterns import pattern_as_dict
 
 
-PROMPT_VERSION = "cppl-agent-v5-deepagents"
-IR_VERSION = "json-ir-v2"
+PROMPT_VERSION = "cppl-agent-v6-deepagents"
+IR_VERSION = "json-ir-v3"
 
 COMPACT_SYSTEM_PROMPT = r"""You compile one hardware module into a CPPL JSON-IR body.
 Return only one JSON array. The first character must be [ and the last must be ].
@@ -28,10 +28,15 @@ constant{id,op,value,width}; unary not/neg/reverse/or_reduce/and_reduce/xor_redu
 binary add/sub/mul/div/div_s/mod_u/mod_s/and/or/xor/shl/shr_u/shr_s/eq/ne/lt_s/lt_u/le_s/le_u/gt_s/gt_u/ge_s/ge_u{id,op,args:[a,b]};
 concat{id,op,args:[msb,...,lsb]}; extract{id,op,args:[x],lowBit,width};
 mux{id,op,args:[sel,true,false]}; sext/zext{id,op,args:[x],width};
-reg{id,op,args:[data],clock,reset?,resetValue?,enable?,width?};
+reg{id,op,args:[data],clock,reset?,resetValue?,asyncReset?,enable?,width?};
 mem{id:[read_ids],op,width,depth,clock,reset?,name?,initFile?,initFormat?,reads:[{addr,enable}],writes:[{addr,data,enable,mask?}]};
 instance{id:[output_ids],op,module,name?,args:{child_input:value_id}};
 output{op:"output",args:{output_port:value_id}}.
+
+Register reset is synchronous by default. For asynchronous reset set asyncReset
+to true on reg and supply reset and a constant resetValue. Reset is active high
+and overrides enable. For active-low resets use a not op on the reset input.
+Memory reset is synchronous.
 
 For a masked memory write, mask has the memory element width: 1 bits update the
 corresponding stored bits from data and 0 bits preserve old stored bits. Omit mask

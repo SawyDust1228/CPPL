@@ -46,6 +46,7 @@ print(design.to_verilog())
 Key points:
 - `In[N]` / `Out[N]` specify N-bit input/output ports
 - `Clock` specifies a dedicated clock input port, for example `clk: Clock`
+- For an asynchronous register, describe the reset polarity and value in the module docstring, e.g. "On a falling edge of rst_n immediately clear q to zero. Otherwise capture d on rising clk when en is high."
 - Single output uses `-> Out[N]` (named `"out"`), multiple outputs use `-> {"name": Out[N], ...}`
 - Docstrings describe the logic in natural language for the LLM
 - Modules can instantiate other modules by calling them; use f-string returns to reference instance outputs
@@ -239,13 +240,34 @@ The intermediate representation is a JSON array of modules. Each module has `nam
 
 Supported operations: `constant`, `add`, `sub`, `mul`, `div`, `div_s`, `mod_u`, `mod_s`, `and`, `or`, `xor`, `not`, `neg`, `reverse`, `shl`, `shr_u`, `shr_s`, `eq`, `ne`, `lt_s`, `lt_u`, `ge_s`, `ge_u`, `gt_s`, `gt_u`, `le_s`, `le_u`, `or_reduce`, `and_reduce`, `xor_reduce`, `concat`, `extract`, `mux`, `sext`, `zext`, `reg`, `mem`, `instance`, `output`.
 
+### Register reset (`reg`)
+
+The optional boolean `asyncReset` defaults to `false`. A register with a
+`reset` needs a constant `resetValue`. Reset takes priority over `enable`.
+The following body fragment uses the same active-low input for two registers.
+
+```json
+[
+  {"id": "rst", "op": "not", "args": ["rst_n"]},
+  {"id": "sync_q", "op": "reg", "args": ["d"], "clock": "clk",
+   "reset": "rst", "resetValue": 0, "enable": "en"},
+  {"id": "async_q", "op": "reg", "args": ["d"], "clock": "clk",
+   "reset": "rst", "resetValue": 0, "asyncReset": true, "enable": "en"}
+]
+```
+
+When `rst_n` falls between clock edges, `async_q` clears immediately and
+`sync_q` waits for a rising edge. Releasing reset alone leaves both values
+unchanged. Both capture `d` on the next enabled rising edge. Use the reset
+signal directly for active-high inputs. Only registers support `asyncReset`.
+
 ## IR Simulation
 
 The pure-Python interpreter supports the complete JSON-IR, including registers,
 memories, multiple clock domains, and hierarchical instances. Inputs retain
-their previous values when omitted; registers and uninitialized memories start
-at zero. A register or memory updates only when its clock input changes from 0
-to 1.
+their previous values when omitted. Registers and uninitialized memories start
+at zero, then any asserted asynchronous resets take effect. Register data,
+synchronous resets and memory writes update on rising clock edges.
 
 ```python
 from cppl import Interpreter
@@ -308,7 +330,7 @@ for supported model identifiers. Optional compiler settings use the
 `CPPL_AGENT_` prefix. See `.env.example` for examples.
 
 The compiler uses [Deep Agents](https://github.com/langchain-ai/deepagents) for
-agent execution and [PyCDE](https://github.com/llvm/circt) for MLIR and Verilog
+agent execution and [PyCDE 0.13.1](https://pypi.org/project/pycde/0.13.1/) for MLIR and Verilog
 generation.
 
 ## Citation

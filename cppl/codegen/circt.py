@@ -385,7 +385,13 @@ class _ModuleEmitter:
                 IntegerAttr.get(integer_type(data_w), rv)
             ).result
 
-        if op.enable:
+        if op.asyncReset:
+            # firreg has no enable operand. Feed the current Q back on hold,
+            # leaving reset outside the mux so it always has priority.
+            if op.enable:
+                data = comb.mux(self.get_value(op.enable), data, self.get_value(op.id))
+            self._env[op.id] = seq.firreg(data, clk, is_async=True, **kwargs)
+        elif op.enable:
             self._env[op.id] = seq.compreg_ce(
                 data, clk, self.get_value(op.enable), **kwargs
             )
@@ -700,11 +706,16 @@ def generate_verilog(
     with Context() as ctx, Location.unknown():
         circt.register_dialects(ctx)
         mlir_module = build_mlir_module(modules, all_widths, ctx)
+        # Keep array declarations compatible with readmem injection. Icarus
+        # also needs shared expressions hoisted out of procedural blocks.
+        mlir_module.operation.attributes["circt.loweringOptions"] = StringAttr.get(
+            "svVarDeclStyle=reg,disallowLocalVariables"
+        )
 
         pipeline = [
             "hw.module(lower-seq-hlmem)",
             "lower-seq-firmem",
-            "lower-seq-to-sv",
+            "lower-seq-to-sv{disable-reg-randomization}",
         ]
         if optimize:
             pipeline.extend(

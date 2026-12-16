@@ -88,10 +88,11 @@ class RegOp:
     op: str  # "reg"
     args: List[str]  # exactly 1 element (data input)
     clock: str  # 1-bit clock signal reference
-    reset: str = ""  # optional: 1-bit synchronous reset signal
+    reset: str = ""  # optional: 1-bit active-high reset signal
     resetValue: Union[int, str] = 0  # required when reset is provided
     enable: str = ""  # optional: 1-bit clock enable signal
     width: int = 0  # optional explicit width (breaks inference cycles)
+    asyncReset: bool = False  # assert reset independently of the clock
 
 
 @dataclass(frozen=True)

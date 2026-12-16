@@ -2,8 +2,8 @@
 
 The interpreter is intentionally a deterministic two-state simulator.  Every
 value is represented as a width-limited integer, registers and uninitialized
-memories start at zero, and sequential state changes only on rising clock
-edges.
+memories start at zero, and asynchronous register resets take effect even
+between rising clock edges.
 """
 
 from __future__ import annotations
@@ -133,7 +133,7 @@ class Interpreter:
         """Apply top-level inputs, process clock edges, and return outputs.
 
         ``inputs`` may be partial; omitted ports retain their previous values.
-        A sequential operation updates only when its clock changes from 0 to 1.
+        An asserted asynchronous reset takes priority over clock and enable.
         """
         if inputs is not None:
             self.apply_inputs(inputs)
@@ -196,8 +196,9 @@ class Interpreter:
         self.reset_instance(self._root)
         self._initializing = True
         try:
-            self.evaluate_instance(self._root, self._root.inputs)
-            self.record_clock_levels(self._root)
+            # Settle initially asserted resets, including inverted reset inputs,
+            # without treating initial clock levels as edges.
+            self.evaluate()
         finally:
             self._initializing = False
 
@@ -633,7 +634,9 @@ class Interpreter:
             if not isinstance(op, (RegOp, MemOp)):
                 continue
             current_clock = env[op.clock] & 1
-            if instance.previous_clocks[index] or not current_clock:
+            rising = not self._initializing and current_clock and not instance.previous_clocks[index]
+            async_reset = isinstance(op, RegOp) and op.asyncReset and env[op.reset]
+            if not rising and not async_reset:
                 continue
             if isinstance(op, RegOp):
                 if op.reset and env[op.reset]:
@@ -645,6 +648,10 @@ class Interpreter:
                     next_value = env[op.args[0]]
                 else:
                     next_value = instance.registers[index]
+
+                # A held asynchronous reset must settle after updating Q once.
+                if next_value == instance.registers[index]:
+                    continue
 
                 def update_reg(
                     target: _InstanceState = instance,

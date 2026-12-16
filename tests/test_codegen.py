@@ -660,6 +660,16 @@ MEM_BASIC_JSON = """[
 
 
 class TestMem:
+    @pytest.mark.parametrize(("fmt", "task"), [("hex", "$readmemh"), ("bin", "$readmemb")])
+    def test_initialized_array_export(self, fmt, task):
+        import json
+
+        design = json.loads(MEM_BASIC_JSON)
+        design[0]["body"][0].update(name="words", initFile="boot.dat", initFormat=fmt)
+        verilog = compile_verilog_fixture(design)
+        assert verilog.count(f'{task}("boot.dat", words);') == 1
+        assert verilog.index("words[") < verilog.index(task)
+
     def test_mem_basic(self):
         mlir = compile_fixture(MEM_BASIC_JSON)
         assert "seq.hlmem" in mlir

@@ -5,5 +5,5 @@ langchain-core>=1.9.2,<2
 langchain-openai>=1,<2
 langchain-anthropic>=1,<2
 pydantic>=2.7,<3
-pycde==0.9.1.dev146
+pycde==0.13.1
 termcolor<3

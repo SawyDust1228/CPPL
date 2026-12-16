@@ -192,6 +192,9 @@ def parse_operation(raw: Dict[str, Any], ctx: str, index: int) -> Operation:
 
     loc = f"{ctx} body[{index}] (op='{op}')"
 
+    if "asyncReset" in raw and op != "reg":
+        raise ParseError(f"{loc}: 'asyncReset' is only supported on 'reg'")
+
     if op == "constant":
         return parse_constant_operation(raw, loc)
     elif op == "mux":
@@ -335,6 +338,11 @@ def parse_register_operation(raw: Dict[str, Any], loc: str) -> RegOp:
     reset = raw.get("reset", "")
     enable = raw.get("enable", "")
     reset_value = raw.get("resetValue", 0)
+    async_reset = raw.get("asyncReset", False)
+    if not isinstance(async_reset, bool):
+        raise ParseError(f"{loc}: 'asyncReset' must be a boolean")
+    if async_reset and not reset:
+        raise ParseError(f"{loc}: 'asyncReset' requires a non-empty 'reset' signal")
 
     if reset:
         if not isinstance(reset, str):
@@ -364,6 +372,7 @@ def parse_register_operation(raw: Dict[str, Any], loc: str) -> RegOp:
         resetValue=reset_value,
         enable=enable,
         width=reg_width,
+        asyncReset=async_reset,
     )
 
 
